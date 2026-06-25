@@ -1,0 +1,98 @@
+// En compilaciones de release ocultamos la consola de Windows; en debug la dejamos para ver logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod preview;
+mod recorder;
+mod storage;
+
+use app::RecorderApp;
+
+fn main() -> eframe::Result {
+    // Modo de prueba sin interfaz: graba unos segundos del monitor primario y sale.
+    // Útil para verificar el pipeline (vídeo + audio) sin abrir la ventana.
+    if std::env::args().any(|a| a == "--selftest") {
+        run_selftest();
+        return Ok(());
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([480.0, 800.0])
+            .with_min_inner_size([460.0, 680.0])
+            .with_title("Grabador de Pantalla"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Grabador de Pantalla",
+        native_options,
+        Box::new(|cc| Ok(Box::new(RecorderApp::new(cc)))),
+    )
+}
+
+/// Graba 5 segundos del monitor primario a un MP4 temporal y reporta el resultado.
+fn run_selftest() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let seconds = 5u64;
+    let Ok(monitors) = windows_capture::monitor::Monitor::enumerate() else {
+        eprintln!("[selftest] no se pudieron enumerar monitores");
+        return;
+    };
+    let Some(monitor) = monitors.into_iter().next() else {
+        eprintln!("[selftest] no hay monitores");
+        return;
+    };
+    let width = monitor.width().unwrap_or(0);
+    let height = monitor.height().unwrap_or(0);
+    let path = std::env::temp_dir().join("screen-recorder-selftest.mp4");
+    let _ = std::fs::remove_file(&path);
+
+    let (events_tx, events_rx) = channel();
+    let (audio_tx, audio_rx) = channel();
+    let config = recorder::RecordConfig {
+        monitor,
+        width,
+        height,
+        path: path.clone(),
+        bitrate: 8_000_000,
+        frame_rate: 30,
+        capture_cursor: true,
+        capture_audio: true,
+    };
+
+    println!("[selftest] grabando {seconds}s ({width}x{height}) con audio en {}", path.display());
+    let engine = audio::AudioEngine::start();
+    let mut session = match recorder::start(config, events_tx, Some(audio_rx)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[selftest] error al iniciar: {e}");
+            return;
+        }
+    };
+    engine.start_recording(audio_tx);
+
+    std::thread::sleep(Duration::from_secs(seconds));
+    session.request_stop();
+
+    // Esperamos a que el hilo de captura finalice el MP4.
+    let _ = events_rx.recv_timeout(Duration::from_secs(10));
+    for _ in 0..50 {
+        if session.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    engine.stop_recording();
+    drop(session);
+    drop(engine);
+
+    match std::fs::metadata(&path) {
+        Ok(m) if m.len() > 0 => println!("[selftest] OK: {} bytes en {}", m.len(), path.display()),
+        Ok(_) => eprintln!("[selftest] FALLO: el archivo quedó vacío"),
+        Err(e) => eprintln!("[selftest] FALLO: no se creó el archivo: {e}"),
+    }
+}
