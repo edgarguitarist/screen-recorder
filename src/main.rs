@@ -17,11 +17,16 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([480.0, 800.0])
+        .with_min_inner_size([460.0, 680.0])
+        .with_title("Grabador de Pantalla");
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 800.0])
-            .with_min_inner_size([460.0, 680.0])
-            .with_title("Grabador de Pantalla"),
+        viewport,
         ..Default::default()
     };
 
@@ -30,6 +35,18 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(|cc| Ok(Box::new(RecorderApp::new(cc)))),
     )
+}
+
+/// Carga el icono de la aplicación (PNG embebido) para la barra de título y la de tareas.
+fn load_window_icon() -> Option<eframe::egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
 }
 
 /// Graba 5 segundos del monitor primario a un MP4 temporal y reporta el resultado.
