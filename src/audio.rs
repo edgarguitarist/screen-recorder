@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use wasapi::{initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use wasapi::{
+    initialize_mta, AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
+};
 
 /// Formato de audio que producimos y que debe coincidir con el del encoder.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -23,6 +25,19 @@ pub const CHANNELS: u32 = 2;
 pub const BITS: u32 = 16;
 /// Bytes por frame de audio (todas las muestras de un instante): canales × bytes por muestra.
 const BLOCK_ALIGN: usize = (CHANNELS as usize) * (BITS as usize / 8);
+
+/// Período de buffer fijo (20 ms en unidades de 100 ns) para el modo de captura por proceso,
+/// donde `get_device_period` no está disponible.
+const PROCESS_BUFFER_HNS: i64 = 200_000;
+
+/// De dónde se captura el audio.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AudioSource {
+    /// Loopback del dispositivo de reproducción por defecto (todo el sistema).
+    System,
+    /// Loopback de un proceso concreto (y, si `include_tree`, sus procesos hijos).
+    Process { pid: u32, include_tree: bool },
+}
 
 /// Estado del destino de grabación; existe solo mientras se está grabando.
 struct RecordSink {
@@ -36,6 +51,8 @@ struct Shared {
     /// Nivel de pico actual en [0, 1], guardado como bits de `f32`.
     level: AtomicU32,
     stop: AtomicBool,
+    /// Fuente de audio deseada; el hilo reconstruye su cliente cuando cambia.
+    source: Mutex<AudioSource>,
 }
 
 /// Motor de audio persistente. Al soltarse (drop) detiene el hilo.
@@ -46,11 +63,12 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Arranca el hilo de audio (medición continua del sistema).
+    /// Arranca el hilo de audio (medición continua; por defecto, del sistema).
     pub fn start() -> Self {
         let shared = Arc::new(Shared {
             level: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            source: Mutex::new(AudioSource::System),
         });
         let sink: Arc<Mutex<Option<RecordSink>>> = Arc::new(Mutex::new(None));
 
@@ -62,6 +80,14 @@ impl AudioEngine {
             .ok();
 
         Self { shared, sink, handle }
+    }
+
+    /// Cambia la fuente de audio (sistema o un proceso). El hilo de captura reconstruye su
+    /// cliente en cuanto detecta el cambio, así que también afecta al medidor en vivo.
+    pub fn set_source(&self, source: AudioSource) {
+        if let Ok(mut guard) = self.shared.source.lock() {
+            *guard = source;
+        }
     }
 
     /// Nivel de pico actual del audio del sistema, en [0, 1].
@@ -97,26 +123,96 @@ impl Drop for AudioEngine {
     }
 }
 
-/// Punto de entrada del hilo. Si WASAPI falla, cae a un modo de respaldo (nivel 0 y, si se está
-/// grabando, silencio) para no colgar el encoder.
+/// Razón por la que el bucle de una fuente concreta terminó.
+enum LoopEnd {
+    /// Se pidió parar el motor.
+    Stop,
+    /// La fuente deseada cambió; hay que reconstruir el cliente.
+    SourceChanged,
+}
+
+/// Fuente de audio deseada en este momento.
+fn current_source(shared: &Shared) -> AudioSource {
+    shared
+        .source
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(AudioSource::System)
+}
+
+/// Punto de entrada del hilo. Construye un cliente para la fuente deseada y lo corre hasta que se
+/// pide parar o la fuente cambia; entonces lo reconstruye. Si una fuente por proceso falla (p. ej.
+/// Windows sin soporte), cae al audio del sistema; si todo falla, mantiene silencio hasta que la
+/// fuente cambie, para no colgar el encoder ni consumir CPU en vano.
 fn run(shared: &Arc<Shared>, sink: &Arc<Mutex<Option<RecordSink>>>) {
-    if let Err(e) = capture_loop(shared, sink) {
-        eprintln!("[audio] loopback no disponible ({e}); medidor inactivo.");
-        fallback_loop(shared, sink);
+    // COM en modo MTA para este hilo (no en el de la interfaz).
+    let _ = initialize_mta();
+
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let source = current_source(shared);
+
+        let end = match capture_once(shared, sink, source, source) {
+            Ok(end) => end,
+            Err(e) => {
+                // Si falló el modo por proceso, probamos el audio del sistema como respaldo.
+                if matches!(source, AudioSource::Process { .. }) {
+                    eprintln!("[audio] loopback por proceso falló ({e}); uso audio del sistema.");
+                    match capture_once(shared, sink, source, AudioSource::System) {
+                        Ok(end) => end,
+                        Err(e2) => {
+                            eprintln!("[audio] audio del sistema no disponible ({e2}); silencio.");
+                            if silence_until_change(shared, sink, source) {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    eprintln!("[audio] loopback no disponible ({e}); silencio.");
+                    if silence_until_change(shared, sink, source) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        };
+
+        match end {
+            LoopEnd::Stop => return,
+            LoopEnd::SourceChanged => continue,
+        }
     }
 }
 
-/// Bucle principal: lee el loopback, actualiza el medidor y alimenta la grabación si la hay.
-fn capture_loop(
+/// Construye el cliente de captura a partir de `use_source` y lee hasta que se pide parar o la
+/// fuente deseada deja de ser `run_source`. Se separan ambas fuentes para poder correr el audio
+/// del sistema como respaldo (`use_source = System`) mientras la fuente deseada sigue siendo un
+/// proceso (`run_source = Process`), sin salir del bucle nada más arrancar.
+fn capture_once(
     shared: &Arc<Shared>,
     sink: &Arc<Mutex<Option<RecordSink>>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    initialize_mta().ok()?;
-
-    let enumerator = DeviceEnumerator::new()?;
-    // Loopback = capturar lo que sale por los altavoces: dispositivo Render + Direction::Capture.
-    let device = enumerator.get_default_device(&Direction::Render)?;
-    let mut audio_client = device.get_iaudioclient()?;
+    run_source: AudioSource,
+    use_source: AudioSource,
+) -> Result<LoopEnd, Box<dyn std::error::Error>> {
+    let (mut audio_client, buffer_hns) = match use_source {
+        AudioSource::System => {
+            let enumerator = DeviceEnumerator::new()?;
+            // Loopback del sistema: dispositivo Render + Direction::Capture.
+            let device = enumerator.get_default_device(&Direction::Render)?;
+            let client = device.get_iaudioclient()?;
+            let (_default_period, min_period) = client.get_device_period()?;
+            (client, min_period)
+        }
+        AudioSource::Process { pid, include_tree } => {
+            // Captura solo el audio de ese proceso (y sus hijos si include_tree). En este modo
+            // get_device_period no funciona, así que usamos un período fijo.
+            let client = AudioClient::new_application_loopback_client(pid, include_tree)?;
+            (client, PROCESS_BUFFER_HNS)
+        }
+    };
 
     // Pedimos 16-bit/48 kHz/estéreo directamente; con autoconvert WASAPI hace la conversión.
     let format = WaveFormat::new(
@@ -127,11 +223,9 @@ fn capture_loop(
         CHANNELS as usize,
         None,
     );
-
-    let (_default_period, min_period) = audio_client.get_device_period()?;
     let mode = StreamMode::EventsShared {
         autoconvert: true,
-        buffer_duration_hns: min_period,
+        buffer_duration_hns: buffer_hns,
     };
     audio_client.initialize_client(&format, &Direction::Capture, &mode)?;
 
@@ -141,7 +235,14 @@ fn capture_loop(
     let mut queue: VecDeque<u8> = VecDeque::new();
     audio_client.start_stream()?;
 
-    while !shared.stop.load(Ordering::SeqCst) {
+    let end = loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            break LoopEnd::Stop;
+        }
+        if current_source(shared) != run_source {
+            break LoopEnd::SourceChanged;
+        }
+
         let _ = event.wait_for_event(100);
 
         if let Err(e) = capture_client.read_from_device_to_deque(&mut queue) {
@@ -161,16 +262,27 @@ fn capture_loop(
                 None => queue.clear(),
             }
         }
-    }
+    };
 
     let _ = audio_client.stop_stream();
-    Ok(())
+    Ok(end)
 }
 
-/// Respaldo cuando no hay loopback: mantiene el nivel a 0 y, si se graba, envía silencio.
-fn fallback_loop(shared: &Arc<Shared>, sink: &Arc<Mutex<Option<RecordSink>>>) {
+/// Mantiene el nivel a 0 y, si se graba, envía silencio, hasta que la fuente deseada cambie o se
+/// pida parar. Devuelve `true` si hay que terminar el hilo.
+fn silence_until_change(
+    shared: &Arc<Shared>,
+    sink: &Arc<Mutex<Option<RecordSink>>>,
+    run_source: AudioSource,
+) -> bool {
     let mut empty: VecDeque<u8> = VecDeque::new();
-    while !shared.stop.load(Ordering::SeqCst) {
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        if current_source(shared) != run_source {
+            return false;
+        }
         thread::sleep(Duration::from_millis(50));
         shared.level.store(0.0f32.to_bits(), Ordering::Relaxed);
         if let Ok(mut guard) = sink.lock() {

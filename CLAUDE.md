@@ -62,13 +62,18 @@ Flujo real:
   codifica y vuelca el audio pendiente del canal. `RecordingSession::request_stop()` finaliza el
   encoder desde un hilo aparte, de modo que el MP4 queda **válido aunque la pantalla esté
   estática** (sin frames nuevos). Descarta el audio previo al primer frame para alinear A/V.
-- **`src/audio.rs`** — Motor de audio del sistema (loopback WASAPI vía `wasapi`) que vive mientras
-  la app está abierta. `AudioEngine` corre un hilo (`capture_loop`) que lee el dispositivo de
-  render por defecto en **PCM 16-bit, 48 kHz, estéreo** (constantes `SAMPLE_RATE`, `CHANNELS`,
-  `BITS` — deben coincidir con las del encoder), publica el nivel de pico para el medidor y, si hay
-  una grabación conectada (`start_recording`), envía un flujo **continuo** al encoder rellenando
-  con silencio los huecos (`emit_until_now`, sincronizado por reloj de pared). Si el loopback
-  falla, cae a `fallback_loop` (nivel 0 y silencio) para no colgar el encoder.
+- **`src/audio.rs`** — Motor de audio (loopback WASAPI vía `wasapi`) que vive mientras la app está
+  abierta. La fuente (`AudioSource`) puede ser **todo el sistema** (dispositivo de render por
+  defecto) o **un proceso concreto** (`AudioClient::new_application_loopback_client`, con
+  `include_tree` para incluir procesos hijos como el servicio de audio de un navegador). `AudioEngine`
+  corre un hilo que construye el cliente de la fuente deseada (`capture_once`) y lo reconstruye
+  cuando `set_source` cambia la fuente (así el medidor y la grabación siguen a la ventana elegida).
+  Lee en **PCM 16-bit, 48 kHz, estéreo** (constantes `SAMPLE_RATE`, `CHANNELS`, `BITS` — deben
+  coincidir con las del encoder), publica el nivel de pico para el medidor y, si hay una grabación
+  conectada (`start_recording`), envía un flujo **continuo** al encoder rellenando con silencio los
+  huecos (`emit_until_now`, sincronizado por reloj de pared). Si el modo por proceso falla (Windows
+  sin soporte), cae al audio del sistema; si todo falla, mantiene silencio (`silence_until_change`)
+  para no colgar el encoder.
 - **`src/preview.rs`** — Vista previa en vivo, independiente de la grabación. `PreviewCapture::start`
   acepta el mismo `CaptureTarget` (monitor o ventana) y despacha a `start_item::<T>()`. Usa
   `windows-capture` limitado a ~30 fps; cada frame se reduce (downscale por muestreo) a una altura
@@ -121,10 +126,11 @@ screen-recorder/
 
 ## Notas
 
-- El audio se captura como loopback del dispositivo de reproducción **predeterminado**; cambiar de
-  salida a mitad de grabación puede detener la captura de audio. Nota: aunque se grabe **una sola
-  ventana**, el audio sigue siendo el del sistema completo (aislar el audio por proceso requeriría
-  la API de *process loopback*, aún no implementada).
+- En modo **Monitor** el audio se captura como loopback del dispositivo de reproducción
+  **predeterminado**; cambiar de salida a mitad de grabación puede detener la captura de audio. En
+  modo **Ventana** se captura solo el audio del **programa** de esa ventana (*process loopback*, con
+  `include_tree` para cubrir procesos hijos como el servicio de audio de un navegador). El *process
+  loopback* requiere Windows 10 20H1+/11; si no está disponible se cae al audio del sistema.
 - La captura por ventana usa `Windows.Graphics.Capture` a nivel de **HWND**: se puede grabar un
   programa/ventana, pero **no una pestaña suelta** de un navegador (todas comparten la misma
   ventana). Si la ventana se minimiza el frame se congela; si se cierra, `on_closed` finaliza el

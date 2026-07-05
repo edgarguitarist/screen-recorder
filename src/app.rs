@@ -11,7 +11,7 @@ use sysinfo::{Pid, ProcessesToUpdate, System};
 use windows_capture::monitor::Monitor;
 use windows_capture::window::Window;
 
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, AudioSource};
 use crate::preview::{PreviewCapture, PreviewFrame};
 use crate::recorder::{self, CaptureTarget, RecordConfig, RecorderEvent, RecordingSession};
 use crate::storage::{self, Config, HistoryEntry};
@@ -51,6 +51,8 @@ struct WindowChoice {
     label: String,
     /// Título crudo de la ventana, para reseleccionarla al reabrir la app.
     title: String,
+    /// PID del proceso dueño de la ventana, para capturar solo su audio.
+    pid: u32,
     width: u32,
     height: u32,
 }
@@ -209,6 +211,7 @@ impl RecorderApp {
             thumb_textures: HashMap::new(),
         };
         app.restart_preview();
+        app.audio.set_source(app.current_audio_source());
         app
     }
 
@@ -234,6 +237,22 @@ impl RecorderApp {
             preview_height: self.preview_view_height,
             two_column_layout: self.two_column_layout,
             two_column_split: self.two_column_split,
+        }
+    }
+
+    /// Fuente de audio acorde a la selección: en modo Ventana, solo el audio de ese programa
+    /// (incluidos sus procesos hijos, p. ej. el servicio de audio de un navegador); en modo
+    /// Monitor, el audio de todo el sistema.
+    fn current_audio_source(&self) -> AudioSource {
+        match self.source_kind {
+            SourceKind::Window => match self.windows.get(self.selected_window) {
+                Some(w) if w.pid != 0 => AudioSource::Process {
+                    pid: w.pid,
+                    include_tree: true,
+                },
+                _ => AudioSource::System,
+            },
+            SourceKind::Monitor => AudioSource::System,
         }
     }
 
@@ -272,6 +291,7 @@ impl RecorderApp {
             .unwrap_or(0)
             .min(self.windows.len().saturating_sub(1));
         self.restart_preview();
+        self.audio.set_source(self.current_audio_source());
     }
 
     /// (Re)inicia la vista previa para la fuente seleccionada (monitor o ventana).
@@ -622,9 +642,22 @@ impl RecorderApp {
         );
     }
 
-    /// Sección de audio: etiqueta + medidor de nivel.
+    /// Sección de audio: etiqueta (según la fuente) + medidor de nivel.
     fn draw_audio(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| ui.label("🔊 Audio del sistema"));
+        let label = match self.source_kind {
+            SourceKind::Window => "🔊 Audio del programa",
+            SourceKind::Monitor => "🔊 Audio del sistema",
+        };
+        ui.horizontal(|ui| {
+            ui.label(label);
+            if matches!(self.source_kind, SourceKind::Window) {
+                ui.label(
+                    egui::RichText::new("(solo esta app)")
+                        .small()
+                        .weak(),
+                );
+            }
+        });
         self.draw_meter(ui);
     }
 
@@ -645,9 +678,10 @@ impl RecorderApp {
             }
         });
 
-        // Si cambió la fuente (tipo o índice), reiniciamos la vista previa.
+        // Si cambió la fuente (tipo o índice), reiniciamos la vista previa y el audio.
         if self.preview_key != Some(self.preview_key_now()) {
             self.restart_preview();
+            self.audio.set_source(self.current_audio_source());
         }
     }
 
@@ -1155,10 +1189,12 @@ fn load_windows() -> Vec<WindowChoice> {
         } else {
             format!("{title} — {proc}")
         };
+        let pid = window.process_id().unwrap_or(0);
         out.push(WindowChoice {
             window,
             label,
             title,
+            pid,
             width,
             height,
         });
