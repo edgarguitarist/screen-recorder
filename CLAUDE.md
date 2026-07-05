@@ -41,16 +41,24 @@ Flujo real:
   + `recorder::start`, graba 5 s y comprueba el archivo) sin abrir ventana. En release usa
   `#![windows_subsystem = "windows"]` para ocultar la consola.
 - **`src/app.rs`** — Toda la interfaz egui: vista previa, medidor de audio (dBFS), selector de
-  monitor, sliders de FPS/bitrate, selector de carpeta, controles Grabar/Detener con cronómetro,
-  monitor de recursos (CPU/RAM del proceso vía `sysinfo`) e historial con miniaturas. Soporta
-  dos layouts (vertical y de dos columnas). `start_recording()` construye `RecordConfig`, crea el
-  canal de audio y arranca `recorder::start` + `audio.start_recording`. `drain_events()` procesa
+  **fuente** (monitor completo o una ventana/programa concreto), sliders de FPS/bitrate, selector
+  de carpeta, controles Grabar/Detener con cronómetro, monitor de recursos (CPU/RAM del proceso vía
+  `sysinfo`) e historial con miniaturas. El selector de fuente (`draw_source_selector`) alterna
+  entre `SourceKind::Monitor` (desplegable de monitores) y `SourceKind::Window` (desplegable de
+  ventanas de `load_windows()` + botón ⟳ para refrescar). `current_target()` resuelve la fuente
+  elegida a un `CaptureTarget` con sus dimensiones (releídas en vivo y redondeadas a pares para las
+  ventanas, que pueden redimensionarse). Soporta dos layouts (vertical y de dos columnas); si la
+  ventana es más estrecha que `TWO_COLUMN_MIN_WIDTH` se fuerza el vertical aunque el usuario tenga
+  activadas las dos columnas (evita que el historial quede aplastado). `start_recording()` construye
+  `RecordConfig`, crea el canal de audio y arranca `recorder::start` + `audio.start_recording`. `drain_events()` procesa
   los `RecorderEvent` del hilo de captura y, al terminar, registra la grabación en el historial.
   Al cerrar la ventana mientras se graba, cancela el cierre, detiene la grabación (para finalizar
   el MP4) y luego cierra.
-- **`src/recorder.rs`** — Captura de vídeo y codificación del MP4. `start()` configura
-  `windows-capture` (`Settings` + `VideoEncoder` con `VideoSettingsSubType::H264`) y lanza la
-  captura con `start_free_threaded`. `CaptureHandler` recibe cada frame (`on_frame_arrived`), lo
+- **`src/recorder.rs`** — Captura de vídeo y codificación del MP4. Define `CaptureTarget`
+  (enum `Monitor`/`Window`, ambos ligeros `Copy`); `start()` desestructura `RecordConfig` y despacha
+  a `start_item::<T>()`, genérico sobre cualquier `T: TryInto<GraphicsCaptureItemType>` (monitor o
+  ventana). Configura `windows-capture` (`Settings` + `VideoEncoder` con `VideoSettingsSubType::H264`)
+  y lanza la captura con `start_free_threaded`. `CaptureHandler` recibe cada frame (`on_frame_arrived`), lo
   codifica y vuelca el audio pendiente del canal. `RecordingSession::request_stop()` finaliza el
   encoder desde un hilo aparte, de modo que el MP4 queda **válido aunque la pantalla esté
   estática** (sin frames nuevos). Descarta el audio previo al primer frame para alinear A/V.
@@ -61,12 +69,13 @@ Flujo real:
   una grabación conectada (`start_recording`), envía un flujo **continuo** al encoder rellenando
   con silencio los huecos (`emit_until_now`, sincronizado por reloj de pared). Si el loopback
   falla, cae a `fallback_loop` (nivel 0 y silencio) para no colgar el encoder.
-- **`src/preview.rs`** — Vista previa en vivo, independiente de la grabación. `PreviewCapture`
-  usa `windows-capture` limitado a ~30 fps; cada frame se reduce (downscale por muestreo) a una
-  altura objetivo, se convierte de BGRA a RGBA y se envía por un `sync_channel(1)` (solo importa el
-  frame más reciente). El último frame se reutiliza como miniatura al iniciar una grabación.
-- **`src/storage.rs`** — Persistencia en JSON. `Config` (monitor, FPS, bitrate, cursor, audio,
-  carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
+- **`src/preview.rs`** — Vista previa en vivo, independiente de la grabación. `PreviewCapture::start`
+  acepta el mismo `CaptureTarget` (monitor o ventana) y despacha a `start_item::<T>()`. Usa
+  `windows-capture` limitado a ~30 fps; cada frame se reduce (downscale por muestreo) a una altura
+  objetivo, se convierte de BGRA a RGBA y se envía por un `sync_channel(1)` (solo importa el frame
+  más reciente). El último frame se reutiliza como miniatura al iniciar una grabación.
+- **`src/storage.rs`** — Persistencia en JSON. `Config` (monitor, fuente ventana + título de la
+  última ventana, FPS, bitrate, cursor, audio, carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
   guardan en `%APPDATA%\screen-recorder\` (config.json, history.json y `thumbnails\`). `Config`
   usa `#[serde(default)]` para tolerar JSON parciales de versiones anteriores. Contiene los tests
   unitarios del repo.
@@ -81,6 +90,10 @@ defecto `%USERPROFILE%\Videos`).
 screen-recorder/
 ├── Cargo.toml          # Paquete y dependencias
 ├── Cargo.lock
+├── build.rs            # Embebe assets/icon.ico en el .exe (recurso Windows, vía winresource)
+├── assets/
+│   ├── icon.ico        # Icono del .exe (multi-resolución, para Explorador/barra de tareas)
+│   └── icon.png        # Mismo icono en PNG, embebido para el icono de la ventana
 ├── README.md           # Documentación de usuario (no modificar aquí)
 ├── CLAUDE.md           # Este archivo
 └── src/
@@ -104,11 +117,19 @@ screen-recorder/
 - `rfd` — diálogo para elegir carpeta de salida.
 - `open` — abrir el vídeo grabado con el reproductor predeterminado.
 - `parking_lot` — mutex para la sesión de grabación.
+- `winresource` (build-dependency) — embebe el icono en el `.exe` al compilar (`build.rs`).
 
 ## Notas
 
 - El audio se captura como loopback del dispositivo de reproducción **predeterminado**; cambiar de
-  salida a mitad de grabación puede detener la captura de audio.
+  salida a mitad de grabación puede detener la captura de audio. Nota: aunque se grabe **una sola
+  ventana**, el audio sigue siendo el del sistema completo (aislar el audio por proceso requeriría
+  la API de *process loopback*, aún no implementada).
+- La captura por ventana usa `Windows.Graphics.Capture` a nivel de **HWND**: se puede grabar un
+  programa/ventana, pero **no una pestaña suelta** de un navegador (todas comparten la misma
+  ventana). Si la ventana se minimiza el frame se congela; si se cierra, `on_closed` finaliza el
+  MP4. El encoder es de tamaño fijo: si la ventana se redimensiona, `send_frame` hace *padding* del
+  frame, así que el archivo sigue válido.
 - La sincronía A/V se logra entregando el audio como flujo continuo marcado por reloj de pared; el
   encoder fija el tiempo del audio contando muestras.
 - No hay CI ni scripts de build adicionales: todo se gestiona con `cargo`.

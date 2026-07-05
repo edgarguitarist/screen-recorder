@@ -9,19 +9,48 @@ use eframe::egui;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use windows_capture::monitor::Monitor;
+use windows_capture::window::Window;
 
 use crate::audio::AudioEngine;
 use crate::preview::{PreviewCapture, PreviewFrame};
-use crate::recorder::{self, RecordConfig, RecorderEvent, RecordingSession};
+use crate::recorder::{self, CaptureTarget, RecordConfig, RecorderEvent, RecordingSession};
 use crate::storage::{self, Config, HistoryEntry};
 
 /// Altura (en píxeles) a la que se escala la vista previa antes de subirla como textura.
 const PREVIEW_HEIGHT: u32 = 360;
 
+/// Límites de la altura visible de la vista previa al redimensionarla con el tirador.
+const PREVIEW_MIN_HEIGHT: f32 = 120.0;
+const PREVIEW_MAX_HEIGHT: f32 = 1200.0;
+
+/// Ancho disponible (px) mínimo para que el layout de dos columnas quepa sin aplastar el
+/// historial. Por debajo se fuerza el layout vertical aunque el usuario tenga activadas las
+/// dos columnas, evitando que la columna derecha quede tan estrecha que el texto se parta
+/// letra por letra.
+const TWO_COLUMN_MIN_WIDTH: f32 = 620.0;
+
+/// Tipo de fuente a capturar: un monitor completo o una ventana/programa.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Monitor,
+    Window,
+}
+
 /// Un monitor disponible para grabar, con sus datos ya resueltos para mostrarlos.
 struct MonitorChoice {
     monitor: Monitor,
     label: String,
+    width: u32,
+    height: u32,
+}
+
+/// Una ventana/programa disponible para grabar.
+struct WindowChoice {
+    window: Window,
+    /// Texto mostrado en el desplegable (ej. "YouTube — chrome.exe").
+    label: String,
+    /// Título crudo de la ventana, para reseleccionarla al reabrir la app.
+    title: String,
     width: u32,
     height: u32,
 }
@@ -38,8 +67,12 @@ struct CurrentRecording {
 
 /// Estado de la aplicación.
 pub struct RecorderApp {
+    /// Fuente de captura activa (monitor completo o una ventana/programa).
+    source_kind: SourceKind,
     monitors: Vec<MonitorChoice>,
-    selected: usize,
+    selected_monitor: usize,
+    windows: Vec<WindowChoice>,
+    selected_window: usize,
     output_dir: PathBuf,
 
     frame_rate: u32,
@@ -65,8 +98,16 @@ pub struct RecorderApp {
     preview_tx: SyncSender<PreviewFrame>,
     preview_rx: Receiver<PreviewFrame>,
     preview_texture: Option<egui::TextureHandle>,
-    preview_monitor_idx: Option<usize>,
+    /// Clave (tipo de fuente + índice) de la fuente que se está previsualizando; si cambia, se
+    /// reinicia la vista previa.
+    preview_key: Option<(SourceKind, usize)>,
     last_preview: Option<(usize, usize, Vec<u8>)>,
+    /// Altura visible de la vista previa (px), ajustable arrastrando su tirador.
+    preview_view_height: f32,
+    /// Layout de dos columnas (true) o vertical de una columna (false).
+    two_column_layout: bool,
+    /// Fracción del ancho (0..1) de la columna izquierda en el layout de dos columnas.
+    two_column_split: f32,
 
     // Monitor de recursos (CPU/RAM del proceso).
     sys: System,
@@ -90,11 +131,28 @@ impl RecorderApp {
         let history = storage::load_history();
 
         let monitors = load_monitors();
-        let selected = if monitors.is_empty() {
+        let selected_monitor = if monitors.is_empty() {
             0
         } else {
             config.selected_monitor.min(monitors.len() - 1)
         };
+
+        let windows = load_windows();
+        let source_kind = if config.capture_window {
+            SourceKind::Window
+        } else {
+            SourceKind::Monitor
+        };
+        // Al reabrir, intentamos recuperar la última ventana elegida por su título.
+        let selected_window = if config.last_window_title.is_empty() {
+            0
+        } else {
+            windows
+                .iter()
+                .position(|w| w.title == config.last_window_title)
+                .unwrap_or(0)
+        };
+
         let output_dir = config
             .output_dir
             .filter(|p| p.is_dir())
@@ -111,8 +169,11 @@ impl RecorderApp {
             .unwrap_or(1.0);
 
         let mut app = Self {
+            source_kind,
             monitors,
-            selected,
+            selected_monitor,
+            windows,
+            selected_window,
             output_dir,
             frame_rate: config.frame_rate,
             bitrate_mbps: config.bitrate_mbps,
@@ -131,8 +192,13 @@ impl RecorderApp {
             preview_tx,
             preview_rx,
             preview_texture: None,
-            preview_monitor_idx: None,
+            preview_key: None,
             last_preview: None,
+            preview_view_height: config
+                .preview_height
+                .clamp(PREVIEW_MIN_HEIGHT, PREVIEW_MAX_HEIGHT),
+            two_column_layout: config.two_column_layout,
+            two_column_split: config.two_column_split.clamp(0.2, 0.8),
             sys: System::new(),
             self_pid: sysinfo::get_current_pid().ok(),
             cpu_divisor,
@@ -153,25 +219,71 @@ impl RecorderApp {
     /// Configuración actual, para persistirla.
     fn current_config(&self) -> Config {
         Config {
-            selected_monitor: self.selected,
+            selected_monitor: self.selected_monitor,
+            capture_window: matches!(self.source_kind, SourceKind::Window),
+            last_window_title: self
+                .windows
+                .get(self.selected_window)
+                .map(|w| w.title.clone())
+                .unwrap_or_default(),
             frame_rate: self.frame_rate,
             bitrate_mbps: self.bitrate_mbps,
             capture_cursor: self.capture_cursor,
             capture_audio: self.capture_audio,
             output_dir: Some(self.output_dir.clone()),
+            preview_height: self.preview_view_height,
+            two_column_layout: self.two_column_layout,
+            two_column_split: self.two_column_split,
         }
     }
 
-    /// (Re)inicia la vista previa para el monitor seleccionado.
+    /// Clave (tipo de fuente + índice seleccionado) que identifica la fuente actual.
+    fn preview_key_now(&self) -> (SourceKind, usize) {
+        match self.source_kind {
+            SourceKind::Monitor => (SourceKind::Monitor, self.selected_monitor),
+            SourceKind::Window => (SourceKind::Window, self.selected_window),
+        }
+    }
+
+    /// Fuente de captura activa junto con sus dimensiones (releídas en vivo para las ventanas,
+    /// que pueden haberse redimensionado). Devuelve `None` si no hay nada seleccionado.
+    fn current_target(&self) -> Option<(CaptureTarget, u32, u32)> {
+        match self.source_kind {
+            SourceKind::Monitor => {
+                let c = self.monitors.get(self.selected_monitor)?;
+                Some((CaptureTarget::Monitor(c.monitor), c.width, c.height))
+            }
+            SourceKind::Window => {
+                let c = self.windows.get(self.selected_window)?;
+                // Releemos el tamaño por si la ventana cambió; H.264 exige dimensiones pares.
+                let w = c.window.width().ok().filter(|v| *v > 0).map_or(c.width, |v| v as u32) & !1;
+                let h = c.window.height().ok().filter(|v| *v > 0).map_or(c.height, |v| v as u32) & !1;
+                Some((CaptureTarget::Window(c.window), w.max(2), h.max(2)))
+            }
+        }
+    }
+
+    /// Re-enumera las ventanas disponibles conservando la selección por título si sigue presente.
+    fn refresh_windows(&mut self) {
+        let prev_title = self.windows.get(self.selected_window).map(|w| w.title.clone());
+        self.windows = load_windows();
+        self.selected_window = prev_title
+            .and_then(|t| self.windows.iter().position(|w| w.title == t))
+            .unwrap_or(0)
+            .min(self.windows.len().saturating_sub(1));
+        self.restart_preview();
+    }
+
+    /// (Re)inicia la vista previa para la fuente seleccionada (monitor o ventana).
     fn restart_preview(&mut self) {
         self.preview = None; // el drop detiene la captura anterior
         self.preview_texture = None;
-        self.preview_monitor_idx = Some(self.selected);
+        self.preview_key = Some(self.preview_key_now());
 
-        let Some(choice) = self.monitors.get(self.selected) else {
+        let Some((target, _, _)) = self.current_target() else {
             return;
         };
-        match PreviewCapture::start(choice.monitor, PREVIEW_HEIGHT, self.preview_tx.clone()) {
+        match PreviewCapture::start(target, PREVIEW_HEIGHT, self.preview_tx.clone()) {
             Ok(preview) => self.preview = Some(preview),
             Err(e) => self.status = e,
         }
@@ -243,11 +355,13 @@ impl RecorderApp {
 
     /// Construye la configuración y lanza la grabación.
     fn start_recording(&mut self) {
-        let Some(choice) = self.monitors.get(self.selected) else {
-            self.status = "No hay un monitor seleccionado.".to_owned();
+        let Some((target, width, height)) = self.current_target() else {
+            self.status = match self.source_kind {
+                SourceKind::Monitor => "No hay un monitor seleccionado.".to_owned(),
+                SourceKind::Window => "No hay una ventana seleccionada.".to_owned(),
+            };
             return;
         };
-        let (width, height, monitor) = (choice.width, choice.height, choice.monitor);
 
         let now = chrono::Local::now();
         let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
@@ -265,7 +379,7 @@ impl RecorderApp {
         };
 
         let config = RecordConfig {
-            monitor,
+            target,
             width,
             height,
             path: path.clone(),
@@ -387,18 +501,36 @@ impl RecorderApp {
     }
 
     /// Dibuja la vista previa (o un marcador mientras arranca).
-    fn draw_preview(&self, ui: &mut egui::Ui) {
-        let max_height = 260.0;
+    ///
+    /// Con `fill_width` (layout de dos columnas) el preview ocupa el ancho disponible —así su
+    /// tamaño lo controla el divisor de columnas—; en caso contrario usa la altura ajustable con
+    /// su propio tirador.
+    fn draw_preview(&mut self, ui: &mut egui::Ui, fill_width: bool) {
+        let avail_w = ui.available_width();
         match &self.preview_texture {
             Some(texture) => {
                 let size = texture.size_vec2();
                 let aspect = if size.x > 0.0 { size.y / size.x } else { 9.0 / 16.0 };
-                let mut w = ui.available_width();
-                let mut h = w * aspect;
-                if h > max_height {
-                    h = max_height;
-                    w = h / aspect;
-                }
+                let (w, h) = if fill_width {
+                    // Llena el ancho; se limita la altura para dejar sitio a controles y config.
+                    let max_h = (ui.available_height() * 0.55).max(120.0);
+                    let mut w = avail_w;
+                    let mut h = w * aspect;
+                    if h > max_h {
+                        h = max_h;
+                        w = h / aspect;
+                    }
+                    (w, h)
+                } else {
+                    // La altura la elige el usuario; si el ancho no cabe, se limita al disponible.
+                    let mut h = self.preview_view_height;
+                    let mut w = h / aspect;
+                    if w > avail_w {
+                        w = avail_w;
+                        h = w * aspect;
+                    }
+                    (w, h)
+                };
                 let image =
                     egui::Image::new(egui::load::SizedTexture::new(texture.id(), egui::vec2(w, h)))
                         .corner_radius(6.0);
@@ -407,10 +539,9 @@ impl RecorderApp {
                 });
             }
             None => {
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 160.0),
-                    egui::Sense::hover(),
-                );
+                let h = self.preview_view_height.min(260.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(avail_w, h), egui::Sense::hover());
                 let painter = ui.painter();
                 painter.rect_filled(rect, egui::CornerRadius::same(6), egui::Color32::from_gray(25));
                 painter.text(
@@ -421,6 +552,34 @@ impl RecorderApp {
                     egui::Color32::from_gray(160),
                 );
             }
+        }
+        // El tirador de altura solo tiene sentido en el layout vertical.
+        if !fill_width {
+            self.draw_preview_resize_handle(ui);
+        }
+    }
+
+    /// Tirador bajo la vista previa: arrastrar verticalmente cambia su altura.
+    fn draw_preview_resize_handle(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::drag());
+
+        let active = response.hovered() || response.dragged();
+        let color = if active {
+            egui::Color32::from_gray(190)
+        } else {
+            egui::Color32::from_gray(90)
+        };
+        let grip = egui::Rect::from_center_size(rect.center(), egui::vec2(64.0, 4.0));
+        ui.painter()
+            .rect_filled(grip, egui::CornerRadius::same(2), color);
+
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if response.dragged() {
+            self.preview_view_height = (self.preview_view_height + response.drag_delta().y)
+                .clamp(PREVIEW_MIN_HEIGHT, PREVIEW_MAX_HEIGHT);
         }
     }
 
@@ -463,10 +622,201 @@ impl RecorderApp {
         );
     }
 
+    /// Sección de audio: etiqueta + medidor de nivel.
+    fn draw_audio(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| ui.label("🔊 Audio del sistema"));
+        self.draw_meter(ui);
+    }
+
+    /// Selector de fuente (monitor completo o ventana/programa) con su desplegable
+    /// correspondiente. Reinicia la vista previa cuando cambia la fuente seleccionada.
+    fn draw_source_selector(&mut self, ui: &mut egui::Ui) {
+        let recording = self.is_recording();
+        ui.add_enabled_ui(!recording, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Fuente:");
+                ui.selectable_value(&mut self.source_kind, SourceKind::Monitor, "🖵 Monitor");
+                ui.selectable_value(&mut self.source_kind, SourceKind::Window, "🗔 Ventana");
+            });
+            ui.add_space(4.0);
+            match self.source_kind {
+                SourceKind::Monitor => self.draw_monitor_combo(ui),
+                SourceKind::Window => self.draw_window_combo(ui),
+            }
+        });
+
+        // Si cambió la fuente (tipo o índice), reiniciamos la vista previa.
+        if self.preview_key != Some(self.preview_key_now()) {
+            self.restart_preview();
+        }
+    }
+
+    /// Desplegable de monitores.
+    fn draw_monitor_combo(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Monitor:");
+            let labels: Vec<String> = self.monitors.iter().map(|m| m.label.clone()).collect();
+            let selected_text = labels
+                .get(self.selected_monitor)
+                .cloned()
+                .unwrap_or_else(|| "—".to_owned());
+            let mut selected = self.selected_monitor;
+            egui::ComboBox::from_id_salt("monitor")
+                .selected_text(selected_text)
+                .width(280.0)
+                .show_ui(ui, |ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        ui.selectable_value(&mut selected, i, label);
+                    }
+                });
+            self.selected_monitor = selected;
+        });
+    }
+
+    /// Desplegable de ventanas/programas, con botón para refrescar la lista.
+    fn draw_window_combo(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Ventana:");
+            let labels: Vec<String> = self.windows.iter().map(|w| w.label.clone()).collect();
+            let selected_text = labels
+                .get(self.selected_window)
+                .cloned()
+                .unwrap_or_else(|| "— (sin ventanas)".to_owned());
+            let mut selected = self.selected_window;
+            egui::ComboBox::from_id_salt("window")
+                .selected_text(selected_text)
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        ui.selectable_value(&mut selected, i, label);
+                    }
+                });
+            self.selected_window = selected;
+
+            if ui
+                .button("⟳")
+                .on_hover_text("Actualizar la lista de ventanas")
+                .clicked()
+            {
+                self.refresh_windows();
+            }
+        });
+        if self.windows.is_empty() {
+            ui.label(
+                egui::RichText::new("No se encontraron ventanas capturables.")
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    /// Opciones de grabación: FPS, calidad, cursor y audio.
+    fn draw_options(&mut self, ui: &mut egui::Ui) {
+        let recording = self.is_recording();
+        ui.add_enabled_ui(!recording, |ui| {
+            ui.add(egui::Slider::new(&mut self.frame_rate, 15..=120).text("FPS"));
+            ui.add(egui::Slider::new(&mut self.bitrate_mbps, 1..=50).text("Calidad (Mbps)"));
+            ui.checkbox(&mut self.capture_cursor, "Capturar el cursor");
+            ui.checkbox(&mut self.capture_audio, "Grabar audio del sistema");
+        });
+    }
+
+    /// Selector de carpeta de salida.
+    fn draw_output_folder(&mut self, ui: &mut egui::Ui) {
+        let recording = self.is_recording();
+        ui.horizontal(|ui| {
+            ui.label("Carpeta:");
+            ui.add_enabled_ui(!recording, |ui| {
+                if ui.button("📁 Elegir…").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_directory(&self.output_dir)
+                        .pick_folder()
+                    {
+                        self.output_dir = dir;
+                    }
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(self.output_dir.display().to_string())
+                .small()
+                .weak(),
+        );
+    }
+
+    /// Controles de grabación (Grabar/Detener) y línea de estado.
+    fn draw_controls(&mut self, ui: &mut egui::Ui) {
+        let recording = self.is_recording();
+        ui.vertical_centered(|ui| {
+            if recording {
+                let elapsed = self
+                    .current
+                    .as_ref()
+                    .map(|c| c.started.elapsed().as_secs())
+                    .unwrap_or(0);
+                ui.label(
+                    egui::RichText::new(format!("⏺ {}", format_duration(elapsed)))
+                        .size(24.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(220, 70, 70)),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add_sized([160.0, 32.0], egui::Button::new("⏹ Detener"))
+                    .clicked()
+                {
+                    self.stop_recording();
+                }
+            } else {
+                let enabled = !self.monitors.is_empty();
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new("⏺ Grabar").min_size([160.0, 32.0].into()),
+                    )
+                    .clicked()
+                {
+                    self.start_recording();
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&self.status).italics());
+            if !recording {
+                if let Some(path) = self.last_output.clone() {
+                    if path.exists() && ui.button("▶ Abrir").clicked() {
+                        let _ = open::that(&path);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Botón para alternar entre el layout vertical y el de dos columnas. Cuando la ventana es
+    /// demasiado estrecha (`wide_enough == false`) el layout de dos columnas no cabe, así que el
+    /// botón se muestra deshabilitado con una pista.
+    fn draw_layout_toggle(&mut self, ui: &mut egui::Ui, wide_enough: bool) {
+        if !wide_enough {
+            ui.add_enabled(false, egui::Button::new("☰ Una columna"))
+                .on_disabled_hover_text("Amplía la ventana para usar dos columnas");
+            return;
+        }
+        let (icon, tip) = if self.two_column_layout {
+            ("☰ Una columna", "Cambiar al layout vertical")
+        } else {
+            ("▥ Dos columnas", "Cambiar al layout de dos columnas")
+        };
+        if ui.button(icon).on_hover_text(tip).clicked() {
+            self.two_column_layout = !self.two_column_layout;
+        }
+    }
+
     /// Dibuja la lista del historial de grabaciones con miniaturas.
-    fn draw_history(&self, ui: &mut egui::Ui) {
+    fn draw_history(&self, ui: &mut egui::Ui, max_height: f32) {
         egui::ScrollArea::vertical()
-            .max_height(190.0)
+            .max_height(max_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.history.is_empty() {
@@ -516,7 +866,7 @@ impl RecorderApp {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "—".to_owned());
-                ui.label(egui::RichText::new(name).strong());
+                ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
                 ui.label(
                     egui::RichText::new(format!(
                         "{} · {} · {} · {}×{}",
@@ -551,6 +901,103 @@ impl RecorderApp {
                         );
                     }
                 });
+            });
+        });
+    }
+
+    /// Layout vertical clásico: todo apilado en una columna.
+    fn draw_vertical_layout(&mut self, ui: &mut egui::Ui) {
+        self.draw_preview(ui, false);
+        ui.add_space(8.0);
+
+        self.draw_audio(ui);
+        ui.add_space(10.0);
+
+        self.draw_source_selector(ui);
+        ui.add_space(4.0);
+        self.draw_options(ui);
+        ui.add_space(8.0);
+        self.draw_output_folder(ui);
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        self.draw_controls(ui);
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Historial").strong());
+        ui.add_space(4.0);
+        self.draw_history(ui, 190.0);
+    }
+
+    /// Layout de dos columnas: a la izquierda preview, controles y configuración;
+    /// a la derecha el historial a toda la altura. El divisor central es arrastrable.
+    fn draw_two_column_layout(&mut self, ui: &mut egui::Ui) {
+        const MIN_COL: f32 = 240.0;
+        let handle_w = 8.0;
+        let total_w = ui.available_width();
+        let col_h = ui.available_height();
+
+        // Ancho de la columna izquierda según la proporción guardada (con mínimos por columna).
+        let max_left = (total_w - handle_w - MIN_COL).max(MIN_COL);
+        let left_w = (total_w * self.two_column_split).clamp(MIN_COL, max_left);
+
+        ui.horizontal_top(|ui| {
+            // --- Columna izquierda: preview, controles y configuración ---
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, col_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    self.draw_preview(ui, true);
+                    ui.add_space(8.0);
+                    self.draw_audio(ui);
+                    ui.add_space(10.0);
+                    self.draw_controls(ui);
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Configuración").strong());
+                    ui.add_space(4.0);
+                    self.draw_source_selector(ui);
+                    ui.add_space(4.0);
+                    self.draw_options(ui);
+                    ui.add_space(8.0);
+                    self.draw_output_folder(ui);
+                },
+            );
+
+            // --- Divisor central arrastrable ---
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(handle_w, col_h), egui::Sense::drag());
+            let active = response.hovered() || response.dragged();
+            let color = if active {
+                egui::Color32::from_gray(190)
+            } else {
+                egui::Color32::from_gray(70)
+            };
+            let line = egui::Rect::from_center_size(rect.center(), egui::vec2(2.0, col_h));
+            ui.painter()
+                .rect_filled(line, egui::CornerRadius::same(1), color);
+            if active {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if response.dragged() && total_w > 0.0 {
+                let new_left = (left_w + response.drag_delta().x).clamp(MIN_COL, max_left);
+                self.two_column_split = (new_left / total_w).clamp(0.2, 0.8);
+            }
+
+            // --- Columna derecha: historial a toda la altura ---
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Historial").strong());
+                ui.add_space(4.0);
+                let hist_h = ui.available_height().max(120.0);
+                self.draw_history(ui, hist_h);
             });
         });
     }
@@ -591,133 +1038,23 @@ impl eframe::App for RecorderApp {
         });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            let recording = self.is_recording();
+            // ¿Cabe el layout de dos columnas? Si no, se fuerza el vertical.
+            let wide_enough = ui.available_width() >= TWO_COLUMN_MIN_WIDTH;
 
-            ui.heading("Grabador de Pantalla");
-            ui.add_space(6.0);
-
-            self.draw_preview(ui);
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| ui.label("🔊 Audio del sistema"));
-            self.draw_meter(ui);
-            ui.add_space(10.0);
-
-            // --- Monitor ---
-            ui.add_enabled_ui(!recording, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Monitor:");
-                    let labels: Vec<String> =
-                        self.monitors.iter().map(|m| m.label.clone()).collect();
-                    let selected_text = labels
-                        .get(self.selected)
-                        .cloned()
-                        .unwrap_or_else(|| "—".to_owned());
-                    let mut selected = self.selected;
-                    egui::ComboBox::from_id_salt("monitor")
-                        .selected_text(selected_text)
-                        .width(280.0)
-                        .show_ui(ui, |ui| {
-                            for (i, label) in labels.iter().enumerate() {
-                                ui.selectable_value(&mut selected, i, label);
-                            }
-                        });
-                    self.selected = selected;
+            // Cabecera: título y toggle de layout alineado a la derecha.
+            ui.horizontal(|ui| {
+                ui.heading("Grabador de Pantalla");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.draw_layout_toggle(ui, wide_enough);
                 });
             });
-            if self.preview_monitor_idx != Some(self.selected) {
-                self.restart_preview();
+            ui.add_space(6.0);
+
+            if self.two_column_layout && wide_enough {
+                self.draw_two_column_layout(ui);
+            } else {
+                self.draw_vertical_layout(ui);
             }
-
-            ui.add_space(4.0);
-
-            // --- Opciones ---
-            ui.add_enabled_ui(!recording, |ui| {
-                ui.add(egui::Slider::new(&mut self.frame_rate, 15..=120).text("FPS"));
-                ui.add(egui::Slider::new(&mut self.bitrate_mbps, 1..=50).text("Calidad (Mbps)"));
-                ui.checkbox(&mut self.capture_cursor, "Capturar el cursor");
-                ui.checkbox(&mut self.capture_audio, "Grabar audio del sistema");
-            });
-
-            ui.add_space(8.0);
-
-            // --- Carpeta de salida ---
-            ui.horizontal(|ui| {
-                ui.label("Carpeta:");
-                ui.add_enabled_ui(!recording, |ui| {
-                    if ui.button("📁 Elegir…").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_directory(&self.output_dir)
-                            .pick_folder()
-                        {
-                            self.output_dir = dir;
-                        }
-                    }
-                });
-            });
-            ui.label(
-                egui::RichText::new(self.output_dir.display().to_string())
-                    .small()
-                    .weak(),
-            );
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            // --- Controles de grabación ---
-            ui.vertical_centered(|ui| {
-                if recording {
-                    let elapsed = self
-                        .current
-                        .as_ref()
-                        .map(|c| c.started.elapsed().as_secs())
-                        .unwrap_or(0);
-                    ui.label(
-                        egui::RichText::new(format!("⏺ {}", format_duration(elapsed)))
-                            .size(24.0)
-                            .strong()
-                            .color(egui::Color32::from_rgb(220, 70, 70)),
-                    );
-                    ui.add_space(4.0);
-                    if ui
-                        .add_sized([160.0, 32.0], egui::Button::new("⏹ Detener"))
-                        .clicked()
-                    {
-                        self.stop_recording();
-                    }
-                } else {
-                    let enabled = !self.monitors.is_empty();
-                    if ui
-                        .add_enabled(
-                            enabled,
-                            egui::Button::new("⏺ Grabar").min_size([160.0, 32.0].into()),
-                        )
-                        .clicked()
-                    {
-                        self.start_recording();
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status).italics());
-                if !recording {
-                    if let Some(path) = self.last_output.clone() {
-                        if path.exists() && ui.button("▶ Abrir").clicked() {
-                            let _ = open::that(&path);
-                        }
-                    }
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new("Historial").strong());
-            ui.add_space(4.0);
-            self.draw_history(ui);
         });
 
         // Repintamos de continuo para que la vista previa y el medidor vayan en vivo.
@@ -792,6 +1129,39 @@ fn load_monitors() -> Vec<MonitorChoice> {
                 height,
             });
         }
+    }
+    out
+}
+
+/// Enumera las ventanas capturables (con título y tamaño válidos), resolviendo su etiqueta.
+fn load_windows() -> Vec<WindowChoice> {
+    let mut out = Vec::new();
+    let Ok(windows) = Window::enumerate() else {
+        return out;
+    };
+    for window in windows {
+        let title = window.title().unwrap_or_default();
+        if title.trim().is_empty() {
+            continue; // ventanas sin título no aportan nada útil al usuario
+        }
+        let width = window.width().unwrap_or(0).max(0) as u32;
+        let height = window.height().unwrap_or(0).max(0) as u32;
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let proc = window.process_name().unwrap_or_default();
+        let label = if proc.is_empty() {
+            title.clone()
+        } else {
+            format!("{title} — {proc}")
+        };
+        out.push(WindowChoice {
+            window,
+            label,
+            title,
+            width,
+            height,
+        });
     }
     out
 }

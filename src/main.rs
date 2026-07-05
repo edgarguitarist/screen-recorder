@@ -71,7 +71,7 @@ fn run_selftest() {
     let (events_tx, events_rx) = channel();
     let (audio_tx, audio_rx) = channel();
     let config = recorder::RecordConfig {
-        monitor,
+        target: recorder::CaptureTarget::Monitor(monitor),
         width,
         height,
         path: path.clone(),

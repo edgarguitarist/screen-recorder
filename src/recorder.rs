@@ -28,11 +28,20 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
+use windows_capture::window::Window;
 
 /// Error usado por el handler de captura.
 type HandlerError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Fuente de la captura: un monitor completo o una ventana/programa concreto. Ambos tipos son
+/// ligeros (`Copy`), así que se comparten sin problema entre la vista previa y la grabación.
+#[derive(Clone, Copy)]
+pub enum CaptureTarget {
+    Monitor(Monitor),
+    Window(Window),
+}
 
 /// Eventos que el hilo de captura envía de vuelta a la GUI.
 pub enum RecorderEvent {
@@ -45,7 +54,7 @@ pub enum RecorderEvent {
 
 /// Parámetros con los que se inicia una grabación.
 pub struct RecordConfig {
-    pub monitor: Monitor,
+    pub target: CaptureTarget,
     pub width: u32,
     pub height: u32,
     pub path: PathBuf,
@@ -236,7 +245,18 @@ pub fn start(
     events: Sender<RecorderEvent>,
     audio_rx: Option<Receiver<Vec<u8>>>,
 ) -> Result<RecordingSession, String> {
-    let cursor = if config.capture_cursor {
+    let RecordConfig {
+        target,
+        width,
+        height,
+        path,
+        bitrate,
+        frame_rate,
+        capture_cursor,
+        capture_audio,
+    } = config;
+
+    let cursor = if capture_cursor {
         CursorCaptureSettings::WithCursor
     } else {
         CursorCaptureSettings::WithoutCursor
@@ -244,17 +264,29 @@ pub fn start(
 
     let flags = Flags {
         events,
-        width: config.width,
-        height: config.height,
-        path: config.path,
-        bitrate: config.bitrate,
-        frame_rate: config.frame_rate,
-        audio_enabled: config.capture_audio,
+        width,
+        height,
+        path,
+        bitrate,
+        frame_rate,
+        audio_enabled: capture_audio,
         audio_rx,
     };
 
+    // El tipo capturado (monitor o ventana) es genérico en `Settings`, así que despachamos aquí.
+    match target {
+        CaptureTarget::Monitor(m) => start_item(m, cursor, flags),
+        CaptureTarget::Window(w) => start_item(w, cursor, flags),
+    }
+}
+
+/// Arranca la captura de un ítem concreto (monitor o ventana) en su propio hilo.
+fn start_item<T>(item: T, cursor: CursorCaptureSettings, flags: Flags) -> Result<RecordingSession, String>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+{
     let settings = Settings::new(
-        config.monitor,
+        item,
         cursor,
         DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,

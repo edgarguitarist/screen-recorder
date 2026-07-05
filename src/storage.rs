@@ -28,22 +28,37 @@ fn ensure_dir(path: &Path) {
 #[serde(default)]
 pub struct Config {
     pub selected_monitor: usize,
+    /// Si es true la fuente de captura es una ventana/programa; si no, un monitor completo.
+    pub capture_window: bool,
+    /// Título de la última ventana elegida, para intentar reseleccionarla al reabrir la app.
+    pub last_window_title: String,
     pub frame_rate: u32,
     pub bitrate_mbps: u32,
     pub capture_cursor: bool,
     pub capture_audio: bool,
     pub output_dir: Option<PathBuf>,
+    /// Altura (en píxeles) elegida para la vista previa, ajustable arrastrando su tirador.
+    pub preview_height: f32,
+    /// Si es true se usa el layout de dos columnas; si no, el vertical de una columna.
+    pub two_column_layout: bool,
+    /// Fracción del ancho (0..1) ocupada por la columna izquierda en el layout de dos columnas.
+    pub two_column_split: f32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             selected_monitor: 0,
+            capture_window: false,
+            last_window_title: String::new(),
             frame_rate: 30,
             bitrate_mbps: 12,
             capture_cursor: true,
             capture_audio: true,
             output_dir: None,
+            preview_height: 360.0,
+            two_column_layout: false,
+            two_column_split: 0.5,
         }
     }
 }
@@ -104,19 +119,29 @@ mod tests {
     fn config_roundtrip() {
         let config = Config {
             selected_monitor: 2,
+            capture_window: true,
+            last_window_title: "Chrome".to_owned(),
             frame_rate: 60,
             bitrate_mbps: 20,
             capture_cursor: false,
             capture_audio: true,
             output_dir: Some(PathBuf::from(r"C:\Videos")),
+            preview_height: 480.0,
+            two_column_layout: true,
+            two_column_split: 0.6,
         };
         let json = serde_json::to_string(&config).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.selected_monitor, 2);
+        assert!(back.capture_window);
+        assert_eq!(back.last_window_title, "Chrome");
         assert_eq!(back.frame_rate, 60);
         assert_eq!(back.bitrate_mbps, 20);
         assert!(!back.capture_cursor);
         assert_eq!(back.output_dir, Some(PathBuf::from(r"C:\Videos")));
+        assert_eq!(back.preview_height, 480.0);
+        assert!(back.two_column_layout);
+        assert_eq!(back.two_column_split, 0.6);
     }
 
     #[test]

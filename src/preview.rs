@@ -6,11 +6,12 @@ use std::sync::mpsc::SyncSender;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
-use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
+
+use crate::recorder::CaptureTarget;
 
 type HandlerError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -97,14 +98,30 @@ pub struct PreviewCapture {
 }
 
 impl PreviewCapture {
-    /// Inicia la vista previa del monitor indicado, escalando a `target_height` píxeles de alto.
+    /// Inicia la vista previa de la fuente indicada (monitor o ventana), escalando a
+    /// `target_height` píxeles de alto.
     pub fn start(
-        monitor: Monitor,
+        target: CaptureTarget,
         target_height: u32,
         tx: SyncSender<PreviewFrame>,
     ) -> Result<Self, String> {
+        match target {
+            CaptureTarget::Monitor(m) => Self::start_item(m, target_height, tx),
+            CaptureTarget::Window(w) => Self::start_item(w, target_height, tx),
+        }
+    }
+
+    /// Arranca la vista previa de un ítem concreto (genérico sobre monitor/ventana).
+    fn start_item<T>(
+        item: T,
+        target_height: u32,
+        tx: SyncSender<PreviewFrame>,
+    ) -> Result<Self, String>
+    where
+        T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+    {
         let settings = Settings::new(
-            monitor,
+            item,
             CursorCaptureSettings::WithCursor,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
