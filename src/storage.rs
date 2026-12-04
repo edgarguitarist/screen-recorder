@@ -36,6 +36,12 @@ pub struct Config {
     pub bitrate_mbps: u32,
     pub capture_cursor: bool,
     pub capture_audio: bool,
+    /// Mezclar el micrófono en la grabación.
+    pub capture_mic: bool,
+    /// Si es true la fuente es una región de un monitor (tiene prioridad sobre `capture_window`).
+    pub capture_region: bool,
+    /// Región elegida `[x, y, ancho, alto]`, en fracciones (0..1) del monitor.
+    pub region: [f32; 4],
     pub output_dir: Option<PathBuf>,
     /// Altura (en píxeles) elegida para la vista previa, ajustable arrastrando su tirador.
     pub preview_height: f32,
@@ -55,6 +61,9 @@ impl Default for Config {
             bitrate_mbps: 12,
             capture_cursor: true,
             capture_audio: true,
+            capture_mic: false,
+            capture_region: false,
+            region: [0.25, 0.25, 0.5, 0.5],
             output_dir: None,
             preview_height: 360.0,
             two_column_layout: false,
@@ -125,6 +134,9 @@ mod tests {
             bitrate_mbps: 20,
             capture_cursor: false,
             capture_audio: true,
+            capture_mic: true,
+            capture_region: true,
+            region: [0.1, 0.2, 0.3, 0.4],
             output_dir: Some(PathBuf::from(r"C:\Videos")),
             preview_height: 480.0,
             two_column_layout: true,
@@ -142,6 +154,8 @@ mod tests {
         assert_eq!(back.preview_height, 480.0);
         assert!(back.two_column_layout);
         assert_eq!(back.two_column_split, 0.6);
+        assert!(back.capture_mic && back.capture_region);
+        assert_eq!(back.region, [0.1, 0.2, 0.3, 0.4]);
     }
 
     #[test]

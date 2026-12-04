@@ -37,6 +37,8 @@ pub enum AudioSource {
     System,
     /// Loopback de un proceso concreto (y, si `include_tree`, sus procesos hijos).
     Process { pid: u32, include_tree: bool },
+    /// Micrófono (dispositivo de captura por defecto).
+    Microphone,
 }
 
 /// Estado del destino de grabación; existe solo mientras se está grabando.
@@ -63,12 +65,17 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Arranca el hilo de audio (medición continua; por defecto, del sistema).
+    /// Arranca el hilo de audio (medición continua) con el audio del sistema.
     pub fn start() -> Self {
+        Self::start_with(AudioSource::System)
+    }
+
+    /// Arranca el hilo de audio (medición continua) con la fuente indicada.
+    pub fn start_with(source: AudioSource) -> Self {
         let shared = Arc::new(Shared {
             level: AtomicU32::new(0),
             stop: AtomicBool::new(false),
-            source: Mutex::new(AudioSource::System),
+            source: Mutex::new(source),
         });
         let sink: Arc<Mutex<Option<RecordSink>>> = Arc::new(Mutex::new(None));
 
@@ -95,12 +102,14 @@ impl AudioEngine {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))
     }
 
-    /// Conecta un destino de grabación: a partir de ahora el audio se envía por `tx`.
-    pub fn start_recording(&self, tx: Sender<Vec<u8>>) {
+    /// Conecta un destino de grabación: a partir de ahora el audio se envía por `tx`, cubriendo
+    /// el tiempo desde `start`. Varios motores con el mismo `start` producen flujos alineados que
+    /// el encoder puede mezclar muestra a muestra.
+    pub fn start_recording(&self, tx: Sender<Vec<u8>>, start: Instant) {
         if let Ok(mut guard) = self.sink.lock() {
             *guard = Some(RecordSink {
                 tx,
-                start: Instant::now(),
+                start,
                 sent_frames: 0,
             });
         }
@@ -211,6 +220,15 @@ fn capture_once(
             // get_device_period no funciona, así que usamos un período fijo.
             let client = AudioClient::new_application_loopback_client(pid, include_tree)?;
             (client, PROCESS_BUFFER_HNS)
+        }
+        AudioSource::Microphone => {
+            // Captura normal (no loopback) del micrófono por defecto; autoconvert lo lleva a
+            // 48 kHz estéreo aunque el micro sea mono.
+            let enumerator = DeviceEnumerator::new()?;
+            let device = enumerator.get_default_device(&Direction::Capture)?;
+            let client = device.get_iaudioclient()?;
+            let (_default_period, min_period) = client.get_device_period()?;
+            (client, min_period)
         }
     };
 

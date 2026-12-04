@@ -49,12 +49,9 @@ fn load_window_icon() -> Option<eframe::egui::IconData> {
     })
 }
 
-/// Graba 5 segundos del monitor primario a un MP4 temporal y reporta el resultado.
+/// Graba dos MP4 temporales de 5 s del monitor primario —uno completo y otro recortado a su
+/// zona central— con el audio del sistema y el micrófono mezclados, y reporta el resultado.
 fn run_selftest() {
-    use std::sync::mpsc::channel;
-    use std::time::Duration;
-
-    let seconds = 5u64;
     let Ok(monitors) = windows_capture::monitor::Monitor::enumerate() else {
         eprintln!("[selftest] no se pudieron enumerar monitores");
         return;
@@ -65,11 +62,36 @@ fn run_selftest() {
     };
     let width = monitor.width().unwrap_or(0);
     let height = monitor.height().unwrap_or(0);
-    let path = std::env::temp_dir().join("screen-recorder-selftest.mp4");
+    let center = [width / 4 & !1, height / 4 & !1, width / 2 & !1, height / 2 & !1];
+
+    let system = audio::AudioEngine::start();
+    let mic = audio::AudioEngine::start_with(audio::AudioSource::Microphone);
+    selftest_pass(monitor, None, &system, &mic, "screen-recorder-selftest.mp4");
+    selftest_pass(monitor, Some(center), &system, &mic, "screen-recorder-selftest-region.mp4");
+}
+
+fn selftest_pass(
+    monitor: windows_capture::monitor::Monitor,
+    crop: Option<[u32; 4]>,
+    system: &audio::AudioEngine,
+    mic: &audio::AudioEngine,
+    file: &str,
+) {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    let seconds = 5u64;
+    let (width, height) = match crop {
+        Some([_, _, w, h]) => (w, h),
+        None => (monitor.width().unwrap_or(0), monitor.height().unwrap_or(0)),
+    };
+    let path = std::env::temp_dir().join(file);
     let _ = std::fs::remove_file(&path);
 
     let (events_tx, events_rx) = channel();
-    let (audio_tx, audio_rx) = channel();
+    let (sys_tx, sys_rx) = channel();
+    let (mic_tx, mic_rx) = channel();
+    let audio_start = Instant::now();
     let config = recorder::RecordConfig {
         target: recorder::CaptureTarget::Monitor(monitor),
         width,
@@ -79,20 +101,29 @@ fn run_selftest() {
         frame_rate: 30,
         capture_cursor: true,
         capture_audio: true,
+        crop,
+        audio_start,
     };
 
-    println!("[selftest] grabando {seconds}s ({width}x{height}) con audio en {}", path.display());
-    let engine = audio::AudioEngine::start();
-    let mut session = match recorder::start(config, events_tx, Some(audio_rx)) {
+    println!("[selftest] grabando {seconds}s ({width}x{height}, recorte {crop:?}) con sistema + micrófono en {}", path.display());
+    let mut session = match recorder::start(config, events_tx, vec![sys_rx, mic_rx]) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("[selftest] error al iniciar: {e}");
             return;
         }
     };
-    engine.start_recording(audio_tx);
+    system.start_recording(sys_tx, audio_start);
+    mic.start_recording(mic_tx, audio_start);
 
-    std::thread::sleep(Duration::from_secs(seconds));
+    let mut peak_sys = 0.0f32;
+    let mut peak_mic = 0.0f32;
+    let until = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < until {
+        peak_sys = peak_sys.max(system.level());
+        peak_mic = peak_mic.max(mic.level());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     session.request_stop();
 
     // Esperamos a que el hilo de captura finalice el MP4.
@@ -103,10 +134,11 @@ fn run_selftest() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    engine.stop_recording();
+    system.stop_recording();
+    mic.stop_recording();
     drop(session);
-    drop(engine);
 
+    println!("[selftest] pico sistema {peak_sys:.3} · pico micrófono {peak_mic:.3}");
     match std::fs::metadata(&path) {
         Ok(m) if m.len() > 0 => println!("[selftest] OK: {} bytes en {}", m.len(), path.display()),
         Ok(_) => eprintln!("[selftest] FALLO: el archivo quedó vacío"),

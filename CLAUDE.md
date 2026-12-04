@@ -17,11 +17,11 @@ cargo run
 cargo build --release
 # El ejecutable queda en target\release\screen-recorder.exe
 
-# Prueba rápida del pipeline sin interfaz: graba 5 s del monitor primario
-# (vídeo + audio) a un MP4 temporal y verifica que no quedó vacío.
+# Prueba rápida del pipeline sin interfaz: graba dos MP4 temporales de 5 s del monitor
+# primario (completo y recortado a su zona central) con sistema + micrófono mezclados.
 cargo run -- --selftest
 
-# Ejecutar los tests (unitarios en src/storage.rs: roundtrip de config e historial)
+# Ejecutar los tests (config/historial, mezcla de audio, volteo de filas, región en píxeles)
 cargo test
 ```
 
@@ -40,17 +40,21 @@ Flujo real:
   Si recibe `--selftest`, ejecuta `run_selftest()` (arma manualmente `RecordConfig` + `AudioEngine`
   + `recorder::start`, graba 5 s y comprueba el archivo) sin abrir ventana. En release usa
   `#![windows_subsystem = "windows"]` para ocultar la consola.
-- **`src/app.rs`** — Toda la interfaz egui: vista previa, medidor de audio (dBFS), selector de
-  **fuente** (monitor completo o una ventana/programa concreto), sliders de FPS/bitrate, selector
+- **`src/app.rs`** — Toda la interfaz egui: vista previa, dos medidores de audio (dBFS: sistema o
+  programa, y micrófono), selector de **fuente** (monitor completo, una ventana/programa concreto o
+  una **región** de un monitor, que se elige arrastrando sobre la vista previa —
+  `draw_region_overlay`— y se guarda en fracciones del monitor; `region_pixels` la pasa a píxeles
+  pares dentro del monitor), sliders de FPS/bitrate, selector
   de carpeta, controles Grabar/Detener con cronómetro, monitor de recursos (CPU/RAM del proceso vía
   `sysinfo`) e historial con miniaturas. El selector de fuente (`draw_source_selector`) alterna
   entre `SourceKind::Monitor` (desplegable de monitores) y `SourceKind::Window` (desplegable de
   ventanas de `load_windows()` + botón ⟳ para refrescar). `current_target()` resuelve la fuente
   elegida a un `CaptureTarget` con sus dimensiones (releídas en vivo y redondeadas a pares para las
-  ventanas, que pueden redimensionarse). Soporta dos layouts (vertical y de dos columnas); si la
+  ventanas, que pueden redimensionarse) y, en modo Región, el recorte. Soporta dos layouts (vertical y de dos columnas); si la
   ventana es más estrecha que `TWO_COLUMN_MIN_WIDTH` se fuerza el vertical aunque el usuario tenga
   activadas las dos columnas (evita que el historial quede aplastado). `start_recording()` construye
-  `RecordConfig`, crea el canal de audio y arranca `recorder::start` + `audio.start_recording`. `drain_events()` procesa
+  `RecordConfig`, crea un canal de audio por motor grabado (sistema y/o micrófono, con el mismo
+  `audio_start`) y arranca `recorder::start` + `start_recording` de cada motor. `drain_events()` procesa
   los `RecorderEvent` del hilo de captura y, al terminar, registra la grabación en el historial.
   Al cerrar la ventana mientras se graba, cancela el cierre, detiene la grabación (para finalizar
   el MP4) y luego cierra.
@@ -59,12 +63,18 @@ Flujo real:
   a `start_item::<T>()`, genérico sobre cualquier `T: TryInto<GraphicsCaptureItemType>` (monitor o
   ventana). Configura `windows-capture` (`Settings` + `VideoEncoder` con `VideoSettingsSubType::H264`)
   y lanza la captura con `start_free_threaded`. `CaptureHandler` recibe cada frame (`on_frame_arrived`), lo
-  codifica y vuelca el audio pendiente del canal. `RecordingSession::request_stop()` finaliza el
+  codifica y vuelca el audio pendiente. Con `crop` (modo Región) recorta el frame en la GPU
+  (`Frame::buffer_crop`), lo voltea (`flip_rows`: sin relleno y de abajo hacia arriba) y lo envía
+  con `send_frame_buffer`. Las entradas de audio (`AudioInput`) se mezclan sumando muestras con
+  saturación (`mix_inputs`); el audio previo al primer frame se descarta **por tiempo** desde
+  `audio_start`, así todas las entradas quedan alineadas. `RecordingSession::request_stop()` finaliza el
   encoder desde un hilo aparte, de modo que el MP4 queda **válido aunque la pantalla esté
   estática** (sin frames nuevos). Descarta el audio previo al primer frame para alinear A/V.
 - **`src/audio.rs`** — Motor de audio (loopback WASAPI vía `wasapi`) que vive mientras la app está
   abierta. La fuente (`AudioSource`) puede ser **todo el sistema** (dispositivo de render por
-  defecto) o **un proceso concreto** (`AudioClient::new_application_loopback_client`, con
+  defecto), **el micrófono** por defecto (`AudioSource::Microphone`, captura normal; la app tiene un
+  segundo `AudioEngine` para él, creado con `start_with`) o **un proceso concreto**
+  (`AudioClient::new_application_loopback_client`, con
   `include_tree` para incluir procesos hijos como el servicio de audio de un navegador). `AudioEngine`
   corre un hilo que construye el cliente de la fuente deseada (`capture_once`) y lo reconstruye
   cuando `set_source` cambia la fuente (así el medidor y la grabación siguen a la ventana elegida).
@@ -80,7 +90,7 @@ Flujo real:
   objetivo, se convierte de BGRA a RGBA y se envía por un `sync_channel(1)` (solo importa el frame
   más reciente). El último frame se reutiliza como miniatura al iniciar una grabación.
 - **`src/storage.rs`** — Persistencia en JSON. `Config` (monitor, fuente ventana + título de la
-  última ventana, FPS, bitrate, cursor, audio, carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
+  última ventana, región, FPS, bitrate, cursor, audio, micrófono, carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
   guardan en `%APPDATA%\screen-recorder\` (config.json, history.json y `thumbnails\`). `Config`
   usa `#[serde(default)]` para tolerar JSON parciales de versiones anteriores. Contiene los tests
   unitarios del repo.

@@ -29,11 +29,28 @@ const PREVIEW_MAX_HEIGHT: f32 = 1200.0;
 /// letra por letra.
 const TWO_COLUMN_MIN_WIDTH: f32 = 620.0;
 
-/// Tipo de fuente a capturar: un monitor completo o una ventana/programa.
+/// Tipo de fuente a capturar: un monitor completo, una ventana/programa o una región de un monitor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceKind {
     Monitor,
     Window,
+    Region,
+}
+
+/// Lado mínimo (px) de la región grabada.
+const REGION_MIN_SIDE: u32 = 16;
+
+/// Pasa una región en fracciones del monitor `[x, y, ancho, alto]` a píxeles, dentro del monitor,
+/// con dimensiones pares (H.264 lo exige) y un tamaño mínimo.
+fn region_pixels(region: [f32; 4], monitor_w: u32, monitor_h: u32) -> [u32; 4] {
+    let axis = |pos: f32, len: f32, total: u32| {
+        let side = ((len * total as f32) as u32).clamp(REGION_MIN_SIDE.min(total), total) & !1;
+        let start = ((pos * total as f32) as u32).min(total - side) & !1;
+        (start, side)
+    };
+    let (x, w) = axis(region[0], region[2], monitor_w);
+    let (y, h) = axis(region[1], region[3], monitor_h);
+    [x, y, w, h]
 }
 
 /// Un monitor disponible para grabar, con sus datos ya resueltos para mostrarlos.
@@ -81,6 +98,11 @@ pub struct RecorderApp {
     bitrate_mbps: u32,
     capture_cursor: bool,
     capture_audio: bool,
+    capture_mic: bool,
+    /// Región a grabar en modo Región: `[x, y, ancho, alto]` en fracciones del monitor.
+    region: [f32; 4],
+    /// Punto (en fracciones) donde empezó el arrastre que está definiendo la región.
+    region_drag: Option<egui::Pos2>,
 
     session: Option<RecordingSession>,
     current: Option<CurrentRecording>,
@@ -94,6 +116,9 @@ pub struct RecorderApp {
     // Audio: motor persistente (mide siempre, alimenta el encoder al grabar).
     audio: AudioEngine,
     meter_level: f32,
+    /// Motor del micrófono: mide siempre y, si se pide, se mezcla en la grabación.
+    mic: AudioEngine,
+    mic_meter_level: f32,
 
     // Vista previa en vivo.
     preview: Option<PreviewCapture>,
@@ -140,7 +165,9 @@ impl RecorderApp {
         };
 
         let windows = load_windows();
-        let source_kind = if config.capture_window {
+        let source_kind = if config.capture_region {
+            SourceKind::Region
+        } else if config.capture_window {
             SourceKind::Window
         } else {
             SourceKind::Monitor
@@ -181,6 +208,9 @@ impl RecorderApp {
             bitrate_mbps: config.bitrate_mbps,
             capture_cursor: config.capture_cursor,
             capture_audio: config.capture_audio,
+            capture_mic: config.capture_mic,
+            region: config.region,
+            region_drag: None,
             session: None,
             current: None,
             last_output: None,
@@ -190,6 +220,8 @@ impl RecorderApp {
             events_rx,
             audio: AudioEngine::start(),
             meter_level: 0.0,
+            mic: AudioEngine::start_with(AudioSource::Microphone),
+            mic_meter_level: 0.0,
             preview: None,
             preview_tx,
             preview_rx,
@@ -224,6 +256,8 @@ impl RecorderApp {
         Config {
             selected_monitor: self.selected_monitor,
             capture_window: matches!(self.source_kind, SourceKind::Window),
+            capture_region: matches!(self.source_kind, SourceKind::Region),
+            region: self.region,
             last_window_title: self
                 .windows
                 .get(self.selected_window)
@@ -233,6 +267,7 @@ impl RecorderApp {
             bitrate_mbps: self.bitrate_mbps,
             capture_cursor: self.capture_cursor,
             capture_audio: self.capture_audio,
+            capture_mic: self.capture_mic,
             output_dir: Some(self.output_dir.clone()),
             preview_height: self.preview_view_height,
             two_column_layout: self.two_column_layout,
@@ -252,7 +287,7 @@ impl RecorderApp {
                 },
                 _ => AudioSource::System,
             },
-            SourceKind::Monitor => AudioSource::System,
+            SourceKind::Monitor | SourceKind::Region => AudioSource::System,
         }
     }
 
@@ -261,23 +296,30 @@ impl RecorderApp {
         match self.source_kind {
             SourceKind::Monitor => (SourceKind::Monitor, self.selected_monitor),
             SourceKind::Window => (SourceKind::Window, self.selected_window),
+            SourceKind::Region => (SourceKind::Region, self.selected_monitor),
         }
     }
 
-    /// Fuente de captura activa junto con sus dimensiones (releídas en vivo para las ventanas,
-    /// que pueden haberse redimensionado). Devuelve `None` si no hay nada seleccionado.
-    fn current_target(&self) -> Option<(CaptureTarget, u32, u32)> {
+    /// Fuente de captura activa junto con las dimensiones del vídeo (releídas en vivo para las
+    /// ventanas, que pueden haberse redimensionado) y el recorte en modo Región. Devuelve `None`
+    /// si no hay nada seleccionado.
+    fn current_target(&self) -> Option<(CaptureTarget, u32, u32, Option<[u32; 4]>)> {
         match self.source_kind {
             SourceKind::Monitor => {
                 let c = self.monitors.get(self.selected_monitor)?;
-                Some((CaptureTarget::Monitor(c.monitor), c.width, c.height))
+                Some((CaptureTarget::Monitor(c.monitor), c.width, c.height, None))
+            }
+            SourceKind::Region => {
+                let c = self.monitors.get(self.selected_monitor)?;
+                let crop = region_pixels(self.region, c.width, c.height);
+                Some((CaptureTarget::Monitor(c.monitor), crop[2], crop[3], Some(crop)))
             }
             SourceKind::Window => {
                 let c = self.windows.get(self.selected_window)?;
                 // Releemos el tamaño por si la ventana cambió; H.264 exige dimensiones pares.
                 let w = c.window.width().ok().filter(|v| *v > 0).map_or(c.width, |v| v as u32) & !1;
                 let h = c.window.height().ok().filter(|v| *v > 0).map_or(c.height, |v| v as u32) & !1;
-                Some((CaptureTarget::Window(c.window), w.max(2), h.max(2)))
+                Some((CaptureTarget::Window(c.window), w.max(2), h.max(2), None))
             }
         }
     }
@@ -300,7 +342,7 @@ impl RecorderApp {
         self.preview_texture = None;
         self.preview_key = Some(self.preview_key_now());
 
-        let Some((target, _, _)) = self.current_target() else {
+        let Some((target, ..)) = self.current_target() else {
             return;
         };
         match PreviewCapture::start(target, PREVIEW_HEIGHT, self.preview_tx.clone()) {
@@ -330,14 +372,14 @@ impl RecorderApp {
         }
     }
 
-    /// Suaviza el nivel del medidor (ataque rápido, caída lenta) a partir del motor de audio.
+    /// Suaviza el nivel de los medidores (ataque rápido, caída lenta) a partir de los motores.
     fn update_meter(&mut self) {
-        let raw = self.audio.level().clamp(0.0, 1.0);
-        if raw > self.meter_level {
-            self.meter_level = raw;
-        } else {
-            self.meter_level = self.meter_level * 0.85 + raw * 0.15;
-        }
+        let smooth = |shown: f32, raw: f32| {
+            let raw = raw.clamp(0.0, 1.0);
+            if raw > shown { raw } else { shown * 0.85 + raw * 0.15 }
+        };
+        self.meter_level = smooth(self.meter_level, self.audio.level());
+        self.mic_meter_level = smooth(self.mic_meter_level, self.mic.level());
     }
 
     /// Refresca el consumo de CPU/RAM del proceso, como mucho una vez por segundo.
@@ -363,21 +405,27 @@ impl RecorderApp {
         }
     }
 
-    /// Genera una miniatura PNG a partir del último frame de preview.
+    /// Genera una miniatura PNG a partir del último frame de preview (recortado en modo Región).
     fn make_thumbnail(&self, stamp: &str) -> Option<PathBuf> {
         let (w, h, rgba) = self.last_preview.as_ref()?;
         let dir = storage::thumbnails_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{stamp}.png"));
-        let image = image::RgbaImage::from_raw(*w as u32, *h as u32, rgba.clone())?;
+        let mut image = image::RgbaImage::from_raw(*w as u32, *h as u32, rgba.clone())?;
+        if self.source_kind == SourceKind::Region {
+            let [x, y, cw, ch] = region_pixels(self.region, *w as u32, *h as u32);
+            image = image::imageops::crop_imm(&image, x, y, cw, ch).to_image();
+        }
         image.save(&path).ok().map(|()| path)
     }
 
     /// Construye la configuración y lanza la grabación.
     fn start_recording(&mut self) {
-        let Some((target, width, height)) = self.current_target() else {
+        let Some((target, width, height, crop)) = self.current_target() else {
             self.status = match self.source_kind {
-                SourceKind::Monitor => "No hay un monitor seleccionado.".to_owned(),
+                SourceKind::Monitor | SourceKind::Region => {
+                    "No hay un monitor seleccionado.".to_owned()
+                }
                 SourceKind::Window => "No hay una ventana seleccionada.".to_owned(),
             };
             return;
@@ -390,13 +438,17 @@ impl RecorderApp {
 
         let thumbnail = self.make_thumbnail(&stamp);
 
-        // Canal de audio hacia el encoder (alimentado por el motor de audio).
-        let (audio_tx, audio_rx) = if self.capture_audio {
-            let (tx, rx) = channel::<Vec<u8>>();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
+        // Un canal hacia el encoder por cada motor de audio que se graba; allí se mezclan.
+        let mut audio_tx: Vec<(&AudioEngine, Sender<Vec<u8>>)> = Vec::new();
+        let mut audio_rx = Vec::new();
+        for (enabled, engine) in [(self.capture_audio, &self.audio), (self.capture_mic, &self.mic)] {
+            if enabled {
+                let (tx, rx) = channel::<Vec<u8>>();
+                audio_tx.push((engine, tx));
+                audio_rx.push(rx);
+            }
+        }
+        let audio_start = Instant::now();
 
         let config = RecordConfig {
             target,
@@ -406,13 +458,15 @@ impl RecorderApp {
             bitrate: self.bitrate_mbps * 1_000_000,
             frame_rate: self.frame_rate,
             capture_cursor: self.capture_cursor,
-            capture_audio: self.capture_audio,
+            capture_audio: !audio_rx.is_empty(),
+            crop,
+            audio_start,
         };
 
         match recorder::start(config, self.events_tx.clone(), audio_rx) {
             Ok(session) => {
-                if let Some(tx) = audio_tx {
-                    self.audio.start_recording(tx);
+                for (engine, tx) in audio_tx {
+                    engine.start_recording(tx, audio_start);
                 }
                 self.session = Some(session);
                 self.current = Some(CurrentRecording {
@@ -494,6 +548,7 @@ impl RecorderApp {
         if finished {
             self.session = None;
             self.audio.stop_recording();
+            self.mic.stop_recording();
             self.record_history();
         }
     }
@@ -527,9 +582,8 @@ impl RecorderApp {
     /// su propio tirador.
     fn draw_preview(&mut self, ui: &mut egui::Ui, fill_width: bool) {
         let avail_w = ui.available_width();
-        match &self.preview_texture {
-            Some(texture) => {
-                let size = texture.size_vec2();
+        match self.preview_texture.as_ref().map(|t| (t.id(), t.size_vec2())) {
+            Some((texture_id, size)) => {
                 let aspect = if size.x > 0.0 { size.y / size.x } else { 9.0 / 16.0 };
                 let (w, h) = if fill_width {
                     // Llena el ancho; se limita la altura para dejar sitio a controles y config.
@@ -551,12 +605,16 @@ impl RecorderApp {
                     }
                     (w, h)
                 };
+                let region_mode = self.source_kind == SourceKind::Region;
+                let editable = region_mode && !self.is_recording();
                 let image =
-                    egui::Image::new(egui::load::SizedTexture::new(texture.id(), egui::vec2(w, h)))
-                        .corner_radius(6.0);
-                ui.vertical_centered(|ui| {
-                    ui.add(image);
-                });
+                    egui::Image::new(egui::load::SizedTexture::new(texture_id, egui::vec2(w, h)))
+                        .corner_radius(6.0)
+                        .sense(if editable { egui::Sense::drag() } else { egui::Sense::hover() });
+                let response = ui.vertical_centered(|ui| ui.add(image)).inner;
+                if region_mode {
+                    self.draw_region_overlay(ui, &response, editable);
+                }
             }
             None => {
                 let h = self.preview_view_height.min(260.0);
@@ -577,6 +635,60 @@ impl RecorderApp {
         if !fill_width {
             self.draw_preview_resize_handle(ui);
         }
+    }
+
+    /// En modo Región: oscurece lo que queda fuera de la región sobre la vista previa y, si
+    /// `editable`, permite redefinirla arrastrando un rectángulo.
+    fn draw_region_overlay(&mut self, ui: &egui::Ui, response: &egui::Response, editable: bool) {
+        let rect = response.rect;
+        let to_norm = |p: egui::Pos2| {
+            egui::pos2(
+                ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0),
+                ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0),
+            )
+        };
+        if editable {
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if response.drag_started() {
+                self.region_drag = response.interact_pointer_pos().map(to_norm);
+            }
+            if let (true, Some(start), Some(pos)) =
+                (response.dragged(), self.region_drag, response.interact_pointer_pos())
+            {
+                let r = egui::Rect::from_two_pos(start, to_norm(pos));
+                // Ignoramos los clics sueltos para no reducir la región a un punto.
+                if r.width() > 0.01 && r.height() > 0.01 {
+                    self.region = [r.min.x, r.min.y, r.width(), r.height()];
+                }
+            }
+            if response.drag_stopped() {
+                self.region_drag = None;
+            }
+        }
+
+        let [x, y, w, h] = self.region;
+        let sel = egui::Rect::from_min_size(
+            rect.min + egui::vec2(x * rect.width(), y * rect.height()),
+            egui::vec2(w * rect.width(), h * rect.height()),
+        );
+        let painter = ui.painter_at(rect);
+        let dim = egui::Color32::from_black_alpha(150);
+        for shade in [
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, sel.min.y)),
+            egui::Rect::from_min_max(egui::pos2(rect.min.x, sel.max.y), rect.max),
+            egui::Rect::from_min_max(egui::pos2(rect.min.x, sel.min.y), egui::pos2(sel.min.x, sel.max.y)),
+            egui::Rect::from_min_max(egui::pos2(sel.max.x, sel.min.y), egui::pos2(rect.max.x, sel.max.y)),
+        ] {
+            painter.rect_filled(shade, 0.0, dim);
+        }
+        painter.rect_stroke(
+            sel,
+            0.0,
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(220, 70, 70)),
+            egui::StrokeKind::Inside,
+        );
     }
 
     /// Tirador bajo la vista previa: arrastrar verticalmente cambia su altura.
@@ -603,9 +715,9 @@ impl RecorderApp {
         }
     }
 
-    /// Dibuja el medidor de nivel de audio (dBFS) con color por zona.
-    fn draw_meter(&self, ui: &mut egui::Ui) {
-        let level = self.meter_level.clamp(0.0, 1.0);
+    /// Dibuja un medidor de nivel de audio (dBFS) con color por zona.
+    fn draw_meter(ui: &mut egui::Ui, level: f32) {
+        let level = level.clamp(0.0, 1.0);
         let db = if level > 1e-6 { 20.0 * level.log10() } else { -90.0 };
         let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0); // mapea -60 dB..0 dB a 0..1
 
@@ -642,23 +754,22 @@ impl RecorderApp {
         );
     }
 
-    /// Sección de audio: etiqueta (según la fuente) + medidor de nivel.
+    /// Sección de audio: un medidor para el sistema (o el programa) y otro para el micrófono.
     fn draw_audio(&self, ui: &mut egui::Ui) {
-        let label = match self.source_kind {
-            SourceKind::Window => "🔊 Audio del programa",
-            SourceKind::Monitor => "🔊 Audio del sistema",
+        let (label, hint) = match self.source_kind {
+            SourceKind::Window => ("🔊 Programa", "Solo el audio de la ventana elegida"),
+            SourceKind::Monitor | SourceKind::Region => ("🔊 Sistema", "Lo que suena por los altavoces"),
         };
-        ui.horizontal(|ui| {
-            ui.label(label);
-            if matches!(self.source_kind, SourceKind::Window) {
-                ui.label(
-                    egui::RichText::new("(solo esta app)")
-                        .small()
-                        .weak(),
-                );
-            }
-        });
-        self.draw_meter(ui);
+        for (label, hint, level) in [
+            (label, hint, self.meter_level),
+            ("🎙 Micrófono", "Micrófono predeterminado de Windows", self.mic_meter_level),
+        ] {
+            ui.horizontal(|ui| {
+                ui.add_sized([96.0, 18.0], egui::Label::new(label))
+                    .on_hover_text(hint);
+                Self::draw_meter(ui, level);
+            });
+        }
     }
 
     /// Selector de fuente (monitor completo o ventana/programa) con su desplegable
@@ -670,11 +781,24 @@ impl RecorderApp {
                 ui.label("Fuente:");
                 ui.selectable_value(&mut self.source_kind, SourceKind::Monitor, "🖵 Monitor");
                 ui.selectable_value(&mut self.source_kind, SourceKind::Window, "🗔 Ventana");
+                ui.selectable_value(&mut self.source_kind, SourceKind::Region, "▭ Región");
             });
             ui.add_space(4.0);
             match self.source_kind {
                 SourceKind::Monitor => self.draw_monitor_combo(ui),
                 SourceKind::Window => self.draw_window_combo(ui),
+                SourceKind::Region => {
+                    self.draw_monitor_combo(ui);
+                    if let Some((_, w, h, _)) = self.current_target() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Arrastra sobre la vista previa para elegir la zona · {w}×{h}"
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                }
             }
         });
 
@@ -752,6 +876,7 @@ impl RecorderApp {
             ui.add(egui::Slider::new(&mut self.bitrate_mbps, 1..=50).text("Calidad (Mbps)"));
             ui.checkbox(&mut self.capture_cursor, "Capturar el cursor");
             ui.checkbox(&mut self.capture_audio, "Grabar audio del sistema");
+            ui.checkbox(&mut self.capture_mic, "Grabar micrófono");
         });
     }
 
@@ -1211,4 +1336,21 @@ fn default_output_dir() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::region_pixels;
+
+    #[test]
+    fn region_queda_dentro_del_monitor_y_con_lados_pares() {
+        assert_eq!(region_pixels([0.25, 0.25, 0.5, 0.5], 1920, 1080), [480, 270, 960, 540]);
+        // Lados impares se redondean a pares.
+        assert_eq!(region_pixels([0.0, 0.0, 0.5, 0.5], 1001, 1001), [0, 0, 500, 500]);
+        // Una región que se sale por la derecha/abajo se desplaza hacia dentro.
+        let [x, y, w, h] = region_pixels([0.9, 0.9, 0.5, 0.5], 1920, 1080);
+        assert!(x + w <= 1920 && y + h <= 1080 && w == 960 && h == 540);
+        // Una región diminuta se agranda al mínimo.
+        assert_eq!(region_pixels([0.5, 0.5, 0.0, 0.0], 1920, 1080)[2..], [16, 16]);
+    }
 }
