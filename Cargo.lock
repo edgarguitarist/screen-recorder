@@ -2845,6 +2845,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "wasapi",
+ "windows",
  "windows-capture",
  "winresource",
 ]

@@ -117,6 +117,7 @@ screen-recorder/
     ├── recorder.rs     # Captura de vídeo y codificación MP4 (windows-capture)
     ├── audio.rs        # Motor de audio del sistema (loopback WASAPI)
     ├── preview.rs      # Vista previa en vivo (captura ligera escalada)
+    ├── hdr.rs          # Monitores HDR: captura RGBA16F → sRGB 8 bits (blanco SDR)
     └── storage.rs      # Persistencia JSON de config e historial (+ tests)
 ```
 
@@ -148,4 +149,10 @@ screen-recorder/
   frame, así que el archivo sigue válido.
 - La sincronía A/V se logra entregando el audio como flujo continuo marcado por reloj de pared; el
   encoder fija el tiempo del audio contando muestras.
+- **HDR**: si el monitor de la fuente tiene HDR activo (`hdr::ToneMap::for_target`, vía
+  `DisplayConfigGetDeviceInfo`), grabación y vista previa capturan en `Rgba16F`, dividen por el
+  blanco SDR del monitor, recortan en 1.0 y pasan a sRGB en la CPU (`send_frame_buffer`). Sin HDR
+  se sigue capturando `Bgra8` por GPU como antes.
+- `.cargo/config.toml` enlaza el runtime de Visual C++ estático (`+crt-static`): el `.exe` es
+  portable y no necesita vcredist.
 - No hay CI ni scripts de build adicionales: todo se gestiona con `cargo`.

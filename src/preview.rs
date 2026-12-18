@@ -11,6 +11,7 @@ use windows_capture::settings::{
     GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 
+use crate::hdr::ToneMap;
 use crate::recorder::CaptureTarget;
 
 type HandlerError = Box<dyn std::error::Error + Send + Sync>;
@@ -25,11 +26,13 @@ pub struct PreviewFrame {
 struct PreviewFlags {
     tx: SyncSender<PreviewFrame>,
     target_height: u32,
+    hdr: Option<ToneMap>,
 }
 
 struct PreviewHandler {
     tx: SyncSender<PreviewFrame>,
     target_height: u32,
+    hdr: Option<ToneMap>,
 }
 
 impl GraphicsCaptureApiHandler for PreviewHandler {
@@ -37,10 +40,8 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
     type Error = HandlerError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            tx: ctx.flags.tx,
-            target_height: ctx.flags.target_height,
-        })
+        let f = ctx.flags;
+        Ok(Self { tx: f.tx, target_height: f.target_height, hdr: f.hdr })
     }
 
     fn on_frame_arrived(
@@ -67,12 +68,23 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
             let row = sy as usize * pitch;
             for x in 0..dst_w {
                 let sx = (x * src_w / dst_w) as usize;
-                let si = row + sx * 4;
                 let di = ((y * dst_w + x) * 4) as usize;
-                // El frame viene en BGRA; egui espera RGBA.
-                rgba[di] = raw[si + 2];
-                rgba[di + 1] = raw[si + 1];
-                rgba[di + 2] = raw[si];
+                match &self.hdr {
+                    // RGBA16F: cada canal son 2 bytes.
+                    Some(tone) => {
+                        let si = row + sx * 8;
+                        rgba[di] = tone.channel(raw, si);
+                        rgba[di + 1] = tone.channel(raw, si + 2);
+                        rgba[di + 2] = tone.channel(raw, si + 4);
+                    }
+                    // El frame viene en BGRA; egui espera RGBA.
+                    None => {
+                        let si = row + sx * 4;
+                        rgba[di] = raw[si + 2];
+                        rgba[di + 1] = raw[si + 1];
+                        rgba[di + 2] = raw[si];
+                    }
+                }
                 rgba[di + 3] = 255;
             }
         }
@@ -105,18 +117,15 @@ impl PreviewCapture {
         target_height: u32,
         tx: SyncSender<PreviewFrame>,
     ) -> Result<Self, String> {
+        let flags = PreviewFlags { tx, target_height, hdr: ToneMap::for_target(&target) };
         match target {
-            CaptureTarget::Monitor(m) => Self::start_item(m, target_height, tx),
-            CaptureTarget::Window(w) => Self::start_item(w, target_height, tx),
+            CaptureTarget::Monitor(m) => Self::start_item(m, flags),
+            CaptureTarget::Window(w) => Self::start_item(w, flags),
         }
     }
 
     /// Arranca la vista previa de un ítem concreto (genérico sobre monitor/ventana).
-    fn start_item<T>(
-        item: T,
-        target_height: u32,
-        tx: SyncSender<PreviewFrame>,
-    ) -> Result<Self, String>
+    fn start_item<T>(item: T, flags: PreviewFlags) -> Result<Self, String>
     where
         T: TryInto<GraphicsCaptureItemType> + Send + 'static,
     {
@@ -128,8 +137,8 @@ impl PreviewCapture {
             // Limitamos la cadencia de la preview (~30 fps) para no cargar el sistema.
             MinimumUpdateIntervalSettings::Custom(std::time::Duration::from_millis(33)),
             DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            PreviewFlags { tx, target_height },
+            if flags.hdr.is_some() { ColorFormat::Rgba16F } else { ColorFormat::Bgra8 },
+            flags,
         );
 
         let control = PreviewHandler::start_free_threaded(settings)

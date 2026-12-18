@@ -580,14 +580,14 @@ impl RecorderApp {
     /// Con `fill_width` (layout de dos columnas) el preview ocupa el ancho disponible —así su
     /// tamaño lo controla el divisor de columnas—; en caso contrario usa la altura ajustable con
     /// su propio tirador.
-    fn draw_preview(&mut self, ui: &mut egui::Ui, fill_width: bool) {
+    /// `fill_max_h`: si es `Some`, llena el ancho con esa altura máxima (layout de dos columnas).
+    fn draw_preview(&mut self, ui: &mut egui::Ui, fill_max_h: Option<f32>) {
         let avail_w = ui.available_width();
         match self.preview_texture.as_ref().map(|t| (t.id(), t.size_vec2())) {
             Some((texture_id, size)) => {
                 let aspect = if size.x > 0.0 { size.y / size.x } else { 9.0 / 16.0 };
-                let (w, h) = if fill_width {
+                let (w, h) = if let Some(max_h) = fill_max_h {
                     // Llena el ancho; se limita la altura para dejar sitio a controles y config.
-                    let max_h = (ui.available_height() * 0.55).max(120.0);
                     let mut w = avail_w;
                     let mut h = w * aspect;
                     if h > max_h {
@@ -632,7 +632,7 @@ impl RecorderApp {
             }
         }
         // El tirador de altura solo tiene sentido en el layout vertical.
-        if !fill_width {
+        if fill_max_h.is_none() {
             self.draw_preview_resize_handle(ui);
         }
     }
@@ -868,12 +868,40 @@ impl RecorderApp {
         }
     }
 
-    /// Opciones de grabación: FPS, calidad, cursor y audio.
-    fn draw_options(&mut self, ui: &mut egui::Ui) {
-        let recording = self.is_recording();
-        ui.add_enabled_ui(!recording, |ui| {
+    /// Configuración completa. Con ancho suficiente va en dos columnas: fuente, FPS y calidad a
+    /// la izquierda; cursor, audio y carpeta a la derecha.
+    fn draw_config(&mut self, ui: &mut egui::Ui) {
+        if ui.available_width() >= 700.0 {
+            ui.columns(2, |c| {
+                self.draw_source_selector(&mut c[0]);
+                c[0].add_space(4.0);
+                self.draw_sliders(&mut c[0]);
+                self.draw_toggles(&mut c[1]);
+                c[1].add_space(8.0);
+                self.draw_output_folder(&mut c[1]);
+            });
+        } else {
+            self.draw_source_selector(ui);
+            ui.add_space(4.0);
+            self.draw_sliders(ui);
+            self.draw_toggles(ui);
+            ui.add_space(8.0);
+            self.draw_output_folder(ui);
+        }
+    }
+
+    /// FPS y calidad.
+    fn draw_sliders(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.is_recording(), |ui| {
             ui.add(egui::Slider::new(&mut self.frame_rate, 15..=120).text("FPS"));
             ui.add(egui::Slider::new(&mut self.bitrate_mbps, 1..=50).text("Calidad (Mbps)"));
+        });
+    }
+
+    /// Cursor y audio.
+    fn draw_toggles(&mut self, ui: &mut egui::Ui) {
+        let recording = self.is_recording();
+        ui.add_enabled_ui(!recording, |ui| {
             ui.checkbox(&mut self.capture_cursor, "Capturar el cursor");
             ui.checkbox(&mut self.capture_audio, "Grabar audio del sistema");
             ui.checkbox(&mut self.capture_mic, "Grabar micrófono");
@@ -978,14 +1006,17 @@ impl RecorderApp {
             .max_height(max_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.history.is_empty() {
-                    ui.add_space(6.0);
-                    ui.weak("Aún no hay grabaciones.");
-                    return;
-                }
-                for entry in &self.history {
+                // Se ocultan (sin borrarlas) las grabaciones cuyo archivo ya no existe: puede
+                // ser un disco desconectado y volver a aparecer.
+                let mut any = false;
+                for entry in self.history.iter().filter(|e| e.path.exists()) {
+                    any = true;
                     self.draw_history_row(ui, entry);
                     ui.separator();
+                }
+                if !any {
+                    ui.add_space(6.0);
+                    ui.weak("Aún no hay grabaciones.");
                 }
             });
     }
@@ -1039,25 +1070,11 @@ impl RecorderApp {
                     .weak(),
                 );
                 ui.horizontal(|ui| {
-                    let exists = entry.path.exists();
-                    if ui
-                        .add_enabled(exists, egui::Button::new("▶ Abrir").small())
-                        .clicked()
-                    {
+                    if ui.small_button("▶ Abrir").clicked() {
                         let _ = open::that(&entry.path);
                     }
-                    if ui
-                        .add_enabled(exists, egui::Button::new("📂 Carpeta").small())
-                        .clicked()
-                    {
+                    if ui.small_button("📂 Carpeta").clicked() {
                         reveal_in_explorer(&entry.path);
-                    }
-                    if !exists {
-                        ui.label(
-                            egui::RichText::new("(no encontrado)")
-                                .small()
-                                .color(egui::Color32::from_rgb(200, 120, 120)),
-                        );
                     }
                 });
             });
@@ -1066,17 +1083,13 @@ impl RecorderApp {
 
     /// Layout vertical clásico: todo apilado en una columna.
     fn draw_vertical_layout(&mut self, ui: &mut egui::Ui) {
-        self.draw_preview(ui, false);
+        self.draw_preview(ui, None);
         ui.add_space(8.0);
 
         self.draw_audio(ui);
         ui.add_space(10.0);
 
-        self.draw_source_selector(ui);
-        ui.add_space(4.0);
-        self.draw_options(ui);
-        ui.add_space(8.0);
-        self.draw_output_folder(ui);
+        self.draw_config(ui);
 
         ui.add_space(10.0);
         ui.separator();
@@ -1111,22 +1124,24 @@ impl RecorderApp {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(left_w);
-                    self.draw_preview(ui, true);
-                    ui.add_space(8.0);
-                    self.draw_audio(ui);
-                    ui.add_space(10.0);
-                    self.draw_controls(ui);
+                    // Scroll propio: con la ventana baja, la configuración no cabe en la columna.
+                    egui::ScrollArea::vertical()
+                        .id_salt("columna_izquierda")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_preview(ui, Some((col_h * 0.55).max(120.0)));
+                            ui.add_space(8.0);
+                            self.draw_audio(ui);
+                            ui.add_space(10.0);
+                            self.draw_controls(ui);
 
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Configuración").strong());
-                    ui.add_space(4.0);
-                    self.draw_source_selector(ui);
-                    ui.add_space(4.0);
-                    self.draw_options(ui);
-                    ui.add_space(8.0);
-                    self.draw_output_folder(ui);
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("Configuración").strong());
+                            ui.add_space(4.0);
+                            self.draw_config(ui);
+                        });
                 },
             );
 

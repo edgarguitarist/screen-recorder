@@ -3,6 +3,7 @@
 
 mod app;
 mod audio;
+mod hdr;
 mod preview;
 mod recorder;
 mod storage;

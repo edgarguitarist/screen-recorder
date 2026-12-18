@@ -19,6 +19,7 @@ use std::time::Instant;
 use parking_lot::Mutex;
 
 use crate::audio;
+use crate::hdr::ToneMap;
 
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
@@ -86,6 +87,8 @@ struct Flags {
     audio_rx: Vec<Receiver<Vec<u8>>>,
     audio_start: Instant,
     crop: Option<[u32; 4]>,
+    /// Monitor con HDR: se captura en RGBA16F y se convierte a SDR en la CPU.
+    hdr: Option<ToneMap>,
 }
 
 /// Una entrada de audio: su canal, lo recibido aún sin mezclar y los bytes a descartar del
@@ -151,6 +154,9 @@ struct CaptureHandler {
     audio: Vec<AudioInput>,
     audio_start: Instant,
     crop: Option<[u32; 4]>,
+    hdr: Option<ToneMap>,
+    width: u32,
+    height: u32,
     /// Buffer reutilizable para el frame recortado.
     crop_buf: Vec<u8>,
     /// Se pone a `true` tras el primer frame de vídeo (para alinear el inicio del audio).
@@ -237,6 +243,9 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
                 .collect(),
             audio_start: f.audio_start,
             crop: f.crop,
+            hdr: f.hdr,
+            width: f.width,
+            height: f.height,
             crop_buf: Vec::new(),
             first_frame_seen: false,
             notified: false,
@@ -253,9 +262,18 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             return Ok(());
         };
 
-        match self.crop {
-            None => encoder.send_frame(frame)?,
-            Some([x, y, w, h]) => {
+        match (self.crop, &self.hdr) {
+            (None, None) => encoder.send_frame(frame)?,
+            (None, Some(tone)) => {
+                let timestamp = frame.timestamp()?.Duration;
+                let mut buffer = frame.buffer()?;
+                let src = (buffer.width() as usize, buffer.height() as usize);
+                let pitch = buffer.row_pitch() as usize;
+                let dst = (self.width as usize, self.height as usize);
+                tone.to_bgra_flipped(buffer.as_raw_buffer(), pitch, src, dst, &mut self.crop_buf);
+                encoder.send_frame_buffer(&self.crop_buf, timestamp)?;
+            }
+            (Some([x, y, w, h]), tone) => {
                 // Si el monitor cambió de resolución y el recorte ya no cabe, saltamos el frame.
                 if x + w > frame.width() || y + h > frame.height() {
                     return Ok(());
@@ -263,7 +281,11 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
                 let timestamp = frame.timestamp()?.Duration;
                 let mut buffer = frame.buffer_crop(x, y, x + w, y + h)?;
                 let pitch = buffer.row_pitch() as usize;
-                flip_rows(buffer.as_raw_buffer(), pitch, w as usize, h as usize, &mut self.crop_buf);
+                let (w, h) = (w as usize, h as usize);
+                match tone {
+                    Some(tone) => tone.to_bgra_flipped(buffer.as_raw_buffer(), pitch, (w, h), (w, h), &mut self.crop_buf),
+                    None => flip_rows(buffer.as_raw_buffer(), pitch, w, h, &mut self.crop_buf),
+                }
                 encoder.send_frame_buffer(&self.crop_buf, timestamp)?;
             }
         }
@@ -362,6 +384,7 @@ pub fn start(
         audio_rx,
         audio_start,
         crop,
+        hdr: ToneMap::for_target(&target),
     };
 
     // El tipo capturado (monitor o ventana) es genérico en `Settings`, así que despachamos aquí.
@@ -383,7 +406,7 @@ where
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
-        ColorFormat::Bgra8,
+        if flags.hdr.is_some() { ColorFormat::Rgba16F } else { ColorFormat::Bgra8 },
         flags,
     );
 
