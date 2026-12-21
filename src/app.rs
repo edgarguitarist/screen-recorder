@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
@@ -23,8 +25,11 @@ const AUTHOR_URL: &str = "https://github.com/edgarguitarist";
 /// Tras «Ahora no», la misma versión no se vuelve a ofrecer hasta pasado este tiempo.
 const UPDATE_SKIP_SECS: i64 = 24 * 3600;
 
-/// Altura (en píxeles) a la que se escala la vista previa antes de subirla como textura.
-const PREVIEW_HEIGHT: u32 = 360;
+/// Altura (en píxeles) de la vista previa hasta saber a qué tamaño se muestra.
+const PREVIEW_HEIGHT: u32 = 720;
+
+/// Altura (en píxeles) de las miniaturas del historial.
+const THUMBNAIL_HEIGHT: u32 = 360;
 
 /// Límites de la altura visible de la vista previa al redimensionarla con el tirador.
 const PREVIEW_MIN_HEIGHT: f32 = 120.0;
@@ -148,6 +153,8 @@ pub struct RecorderApp {
     // Vista previa en vivo.
     preview: Option<PreviewCapture>,
     preview_tx: SyncSender<PreviewFrame>,
+    /// Altura (px físicos) a la que se muestra la vista previa; la captura escala a ese tamaño.
+    preview_target: Arc<AtomicU32>,
     preview_rx: Receiver<PreviewFrame>,
     preview_texture: Option<egui::TextureHandle>,
     /// Clave (tipo de fuente + índice) de la fuente que se está previsualizando; si cambia, se
@@ -270,6 +277,7 @@ impl RecorderApp {
             mic_meter_level: 0.0,
             preview: None,
             preview_tx,
+            preview_target: Arc::new(AtomicU32::new(PREVIEW_HEIGHT)),
             preview_rx,
             preview_texture: None,
             preview_key: None,
@@ -426,7 +434,7 @@ impl RecorderApp {
         let Some((target, ..)) = self.current_target() else {
             return;
         };
-        match PreviewCapture::start(target, PREVIEW_HEIGHT, self.preview_tx.clone()) {
+        match PreviewCapture::start(target, self.preview_target.clone(), self.preview_tx.clone()) {
             Ok(preview) => self.preview = Some(preview),
             Err(e) => self.status = e,
         }
@@ -496,6 +504,10 @@ impl RecorderApp {
         if self.source_kind == SourceKind::Region {
             let [x, y, cw, ch] = region_pixels(self.region, *w as u32, *h as u32);
             image = image::imageops::crop_imm(&image, x, y, cw, ch).to_image();
+        }
+        if image.height() > THUMBNAIL_HEIGHT {
+            let width = (image.width() * THUMBNAIL_HEIGHT / image.height()).max(1);
+            image = image::imageops::thumbnail(&image, width, THUMBNAIL_HEIGHT);
         }
         image.save(&path).ok().map(|()| path)
     }
@@ -690,6 +702,11 @@ impl RecorderApp {
                     }
                     (w, h)
                 };
+                // Margen de 2 px: el redondeo del ancho mueve un poco la altura de un frame a otro.
+                let shown = (h * ui.ctx().pixels_per_point()).round() as u32;
+                if shown.abs_diff(self.preview_target.load(Ordering::Relaxed)) > 2 {
+                    self.preview_target.store(shown, Ordering::Relaxed);
+                }
                 let region_mode = self.source_kind == SourceKind::Region;
                 let editable = region_mode && !self.is_recording();
                 let image =
@@ -906,7 +923,8 @@ impl RecorderApp {
             let mut selected = self.selected_monitor;
             egui::ComboBox::from_id_salt("monitor")
                 .selected_text(selected_text)
-                .width(280.0)
+                .width(ui.available_width().min(280.0))
+                .truncate()
                 .show_ui(ui, |ui| {
                     for (i, label) in labels.iter().enumerate() {
                         ui.selectable_value(&mut selected, i, label);
@@ -926,14 +944,20 @@ impl RecorderApp {
                 .cloned()
                 .unwrap_or_else(|| "— (sin ventanas)".to_owned());
             let mut selected = self.selected_window;
-            egui::ComboBox::from_id_salt("window")
-                .selected_text(selected_text)
-                .width(240.0)
-                .show_ui(ui, |ui| {
-                    for (i, label) in labels.iter().enumerate() {
-                        ui.selectable_value(&mut selected, i, label);
-                    }
-                });
+            // Se reserva sitio para el botón de refrescar: `truncate` ocupa todo el ancho que haya.
+            let width = (ui.available_width() - 44.0).clamp(80.0, 400.0);
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                egui::ComboBox::from_id_salt("window")
+                    .selected_text(selected_text)
+                    .width(width)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (i, label) in labels.iter().enumerate() {
+                            ui.selectable_value(&mut selected, i, label);
+                        }
+                    });
+            });
             self.selected_window = selected;
 
             if ui
@@ -1348,7 +1372,7 @@ impl RecorderApp {
     /// Layout de dos columnas: a la izquierda preview, controles y configuración;
     /// a la derecha el historial a toda la altura. El divisor central es arrastrable.
     fn draw_two_column_layout(&mut self, ui: &mut egui::Ui) {
-        const MIN_COL: f32 = 240.0;
+        const MIN_COL: f32 = 270.0;
         let handle_w = 8.0;
         let total_w = ui.available_width();
         let col_h = ui.available_height();
@@ -1359,31 +1383,33 @@ impl RecorderApp {
 
         ui.horizontal_top(|ui| {
             // --- Columna izquierda: preview, controles y configuración ---
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_w, col_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(left_w);
-                    // Scroll propio: con la ventana baja, la configuración no cabe en la columna.
-                    egui::ScrollArea::vertical()
-                        .id_salt("columna_izquierda")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.draw_preview(ui, Some((col_h * 0.55).max(120.0)));
-                            ui.add_space(8.0);
-                            self.draw_audio(ui);
-                            ui.add_space(10.0);
-                            self.draw_controls(ui);
-
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new("Configuración").strong());
-                            ui.add_space(4.0);
-                            self.draw_config(ui);
-                        });
-                },
+            // Rectángulo fijo: aunque algo dentro no quepa, no empuja el divisor ni el historial.
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(left_w, col_h), egui::Sense::hover());
+            let mut left = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            left.shrink_clip_rect(rect);
+            // Scroll propio: con la ventana baja, la configuración no cabe en la columna.
+            egui::ScrollArea::vertical()
+                .id_salt("columna_izquierda")
+                .auto_shrink([false, false])
+                .show(&mut left, |ui| {
+                    self.draw_preview(ui, Some((col_h * 0.55).max(120.0)));
+                    ui.add_space(8.0);
+                    self.draw_audio(ui);
+                    ui.add_space(10.0);
+                    self.draw_controls(ui);
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Configuración").strong());
+                    ui.add_space(4.0);
+                    self.draw_config(ui);
+                });
 
             // --- Divisor central arrastrable ---
             let (rect, response) =

@@ -91,8 +91,8 @@ Flujo real:
   siguiente arranque). «Ahora no» calla esa versión 24 h (`Config::update_skipped`).
 - **`src/preview.rs`** — Vista previa en vivo, independiente de la grabación. `PreviewCapture::start`
   acepta el mismo `CaptureTarget` (monitor o ventana) y despacha a `start_item::<T>()`. Usa
-  `windows-capture` limitado a ~30 fps; cada frame se reduce (downscale por muestreo) a una altura
-  objetivo, se convierte de BGRA a RGBA y se envía por un `sync_channel(1)` (solo importa el frame
+  `windows-capture` limitado a ~30 fps; cada frame se reduce (`downscale`, promedio de 2×2 muestras) a la altura
+  en píxeles con la que se está mostrando (`preview_target`), se convierte de BGRA a RGBA y se envía por un `sync_channel(1)` (solo importa el frame
   más reciente). El último frame se reutiliza como miniatura al iniciar una grabación.
 - **`src/storage.rs`** — Persistencia en JSON. `Config` (monitor, fuente ventana + título de la
   última ventana, región, FPS, bitrate, cursor, audio y su programa, micrófono y su id, carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
