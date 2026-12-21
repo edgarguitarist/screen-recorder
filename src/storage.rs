@@ -38,6 +38,13 @@ pub struct Config {
     pub capture_audio: bool,
     /// Mezclar el micrófono en la grabación.
     pub capture_mic: bool,
+    /// Id del micrófono elegido; `None` es el predeterminado de Windows.
+    pub mic_id: Option<String>,
+    /// Ejecutable (ej. "chrome.exe") del que se graba el audio en modo Monitor o Región; `None`
+    /// es todo el sistema.
+    pub audio_program: Option<String>,
+    /// Versión descartada con «Ahora no» y cuándo (segundos Unix): se reofrece al día siguiente.
+    pub update_skipped: Option<(String, i64)>,
     /// Si es true la fuente es una región de un monitor (tiene prioridad sobre `capture_window`).
     pub capture_region: bool,
     /// Región elegida `[x, y, ancho, alto]`, en fracciones (0..1) del monitor.
@@ -62,6 +69,9 @@ impl Default for Config {
             capture_cursor: true,
             capture_audio: true,
             capture_mic: false,
+            mic_id: None,
+            audio_program: None,
+            update_skipped: None,
             capture_region: false,
             region: [0.25, 0.25, 0.5, 0.5],
             output_dir: None,
@@ -135,6 +145,9 @@ mod tests {
             capture_cursor: false,
             capture_audio: true,
             capture_mic: true,
+            mic_id: Some("{0.0.1}.{abc}".to_owned()),
+            audio_program: Some("chrome.exe".to_owned()),
+            update_skipped: Some(("0.4.0".to_owned(), 1_800_000_000)),
             capture_region: true,
             region: [0.1, 0.2, 0.3, 0.4],
             output_dir: Some(PathBuf::from(r"C:\Videos")),
@@ -156,6 +169,9 @@ mod tests {
         assert_eq!(back.two_column_split, 0.6);
         assert!(back.capture_mic && back.capture_region);
         assert_eq!(back.region, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(back.mic_id.as_deref(), Some("{0.0.1}.{abc}"));
+        assert_eq!(back.audio_program.as_deref(), Some("chrome.exe"));
+        assert_eq!(back.update_skipped, Some(("0.4.0".to_owned(), 1_800_000_000)));
     }
 
     #[test]

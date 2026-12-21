@@ -17,7 +17,12 @@ con [`egui`/`eframe`](https://crates.io/crates/eframe).
 - **Monitor de recursos**: consumo de CPU y RAM de la aplicación.
 - **Configuración persistente** (monitor, FPS, calidad, cursor, audio, carpeta) en JSON.
 - Selección del monitor a grabar (con su resolución).
-- **Grabación del audio del sistema** (lo que suena por los altavoces), sincronizado con el vídeo.
+- **Grabación del audio del sistema** (lo que suena por los altavoces) o **de un solo programa**,
+  sincronizado con el vídeo. Al grabar una ventana se graba solo el audio de ese programa.
+- **Micrófono** opcional, mezclado con lo anterior, con selector de dispositivo.
+- **Actualizaciones**: al abrir avisa si hay una versión nueva en los
+  [releases](https://github.com/edgarguitarist/screen-recorder/releases/latest), la descarga y se
+  reinicia. También se puede buscar a mano con un clic en la versión, abajo a la derecha.
 - Ajuste de **FPS** (15–120) y **calidad/bitrate** (1–50 Mbps).
 - Captura opcional del cursor.
 - Elección de la carpeta de salida; el archivo se nombra con la fecha y hora
@@ -58,6 +63,7 @@ cargo run -- --selftest
 | `src/recorder.rs`  | Captura de vídeo en un hilo aparte y codificación del MP4 (`windows-capture`). |
 | `src/audio.rs`     | Motor de audio del sistema (loopback WASAPI): mide el nivel y alimenta el encoder al grabar. |
 | `src/preview.rs`   | Vista previa en vivo (captura ligera escalada) en su propio hilo.     |
+| `src/update.rs`    | Busca el último release en GitHub, baja el `.exe` y reemplaza el actual. |
 | `src/storage.rs`   | Persistencia en JSON de la configuración y del historial (`%APPDATA%\screen-recorder\`). |
 
 Los datos (config.json, history.json y las miniaturas) se guardan en `%APPDATA%\screen-recorder\`.
@@ -74,8 +80,6 @@ Los datos (config.json, history.json y las miniaturas) se guardan en `%APPDATA%\
 
 ## Ideas para ampliar
 
-- Añadir el **micrófono** además del sistema (mezclar ambas pistas).
-- Selector de **códec** (H.264 / HEVC) y de dispositivo de audio.
-- Capturar una **ventana** concreta o una **región**, no solo el monitor completo.
+- Selector de **códec** (H.264 / HEVC).
 - **Atajo de teclado global** para iniciar/detener.
 - Bandeja del sistema y cuenta atrás antes de empezar.

@@ -11,10 +11,17 @@ use sysinfo::{Pid, ProcessesToUpdate, System};
 use windows_capture::monitor::Monitor;
 use windows_capture::window::Window;
 
-use crate::audio::{AudioEngine, AudioSource};
+use crate::audio::{self, AudioEngine, AudioSource, Microphone};
 use crate::preview::{PreviewCapture, PreviewFrame};
 use crate::recorder::{self, CaptureTarget, RecordConfig, RecorderEvent, RecordingSession};
 use crate::storage::{self, Config, HistoryEntry};
+use crate::update::{self, Updater};
+
+/// Perfil del autor, enlazado en la barra inferior.
+const AUTHOR_URL: &str = "https://github.com/edgarguitarist";
+
+/// Tras «Ahora no», la misma versión no se vuelve a ofrecer hasta pasado este tiempo.
+const UPDATE_SKIP_SECS: i64 = 24 * 3600;
 
 /// Altura (en píxeles) a la que se escala la vista previa antes de subirla como textura.
 const PREVIEW_HEIGHT: u32 = 360;
@@ -74,6 +81,16 @@ struct WindowChoice {
     height: u32,
 }
 
+/// Un programa abierto cuyo audio se puede grabar por separado.
+#[derive(Clone)]
+struct ProgramChoice {
+    pid: u32,
+    /// Ejecutable (ej. "chrome.exe").
+    name: String,
+    /// Título de una de sus ventanas, para reconocerlo en el desplegable.
+    title: String,
+}
+
 /// Datos de la grabación en curso, para registrarla en el historial al terminar.
 struct CurrentRecording {
     path: PathBuf,
@@ -99,6 +116,12 @@ pub struct RecorderApp {
     capture_cursor: bool,
     capture_audio: bool,
     capture_mic: bool,
+    microphones: Vec<Microphone>,
+    /// Id del micrófono elegido; `None` es el predeterminado de Windows.
+    mic_id: Option<String>,
+    programs: Vec<ProgramChoice>,
+    /// Programa cuyo audio se graba en modo Monitor o Región; `None` es todo el sistema.
+    audio_program: Option<ProgramChoice>,
     /// Región a grabar en modo Región: `[x, y, ancho, alto]` en fracciones del monitor.
     region: [f32; 4],
     /// Punto (en fracciones) donde empezó el arrastre que está definiendo la región.
@@ -109,6 +132,8 @@ pub struct RecorderApp {
     last_output: Option<PathBuf>,
     status: String,
     closing: bool,
+    updater: Updater,
+    update_skipped: Option<(String, i64)>,
 
     events_tx: Sender<RecorderEvent>,
     events_rx: Receiver<RecorderEvent>,
@@ -182,6 +207,21 @@ impl RecorderApp {
                 .unwrap_or(0)
         };
 
+        let programs = load_programs(&windows);
+        let audio_program = config
+            .audio_program
+            .and_then(|name| programs.iter().find(|p| p.name == name).cloned());
+
+        let mut updater = Updater::new();
+        let now = chrono::Local::now().timestamp();
+        updater.check_on_start(
+            config
+                .update_skipped
+                .clone()
+                .filter(|(_, at)| now - at < UPDATE_SKIP_SECS)
+                .map(|(version, _)| version),
+        );
+
         let output_dir = config
             .output_dir
             .filter(|p| p.is_dir())
@@ -209,6 +249,10 @@ impl RecorderApp {
             capture_cursor: config.capture_cursor,
             capture_audio: config.capture_audio,
             capture_mic: config.capture_mic,
+            microphones: audio::list_microphones(),
+            mic_id: config.mic_id.clone(),
+            programs,
+            audio_program,
             region: config.region,
             region_drag: None,
             session: None,
@@ -216,11 +260,13 @@ impl RecorderApp {
             last_output: None,
             status,
             closing: false,
+            updater,
+            update_skipped: config.update_skipped,
             events_tx,
             events_rx,
             audio: AudioEngine::start(),
             meter_level: 0.0,
-            mic: AudioEngine::start_with(AudioSource::Microphone),
+            mic: AudioEngine::start_with(AudioSource::Microphone(config.mic_id)),
             mic_meter_level: 0.0,
             preview: None,
             preview_tx,
@@ -268,6 +314,9 @@ impl RecorderApp {
             capture_cursor: self.capture_cursor,
             capture_audio: self.capture_audio,
             capture_mic: self.capture_mic,
+            mic_id: self.mic_id.clone(),
+            audio_program: self.audio_program.as_ref().map(|p| p.name.clone()),
+            update_skipped: self.update_skipped.clone(),
             output_dir: Some(self.output_dir.clone()),
             preview_height: self.preview_view_height,
             two_column_layout: self.two_column_layout,
@@ -277,7 +326,7 @@ impl RecorderApp {
 
     /// Fuente de audio acorde a la selección: en modo Ventana, solo el audio de ese programa
     /// (incluidos sus procesos hijos, p. ej. el servicio de audio de un navegador); en modo
-    /// Monitor, el audio de todo el sistema.
+    /// Monitor o Región, el del programa elegido o el de todo el sistema.
     fn current_audio_source(&self) -> AudioSource {
         match self.source_kind {
             SourceKind::Window => match self.windows.get(self.selected_window) {
@@ -287,7 +336,39 @@ impl RecorderApp {
                 },
                 _ => AudioSource::System,
             },
-            SourceKind::Monitor | SourceKind::Region => AudioSource::System,
+            SourceKind::Monitor | SourceKind::Region => match &self.audio_program {
+                Some(p) => AudioSource::Process {
+                    pid: p.pid,
+                    include_tree: true,
+                },
+                None => AudioSource::System,
+            },
+        }
+    }
+
+    /// Comprueba que el programa elegido para el audio sigue abierto (si se reabrió, toma su PID
+    /// nuevo). Si ya no está devuelve el error a mostrar, en vez de grabar otra cosa en silencio.
+    fn check_audio_program(&mut self) -> Result<(), String> {
+        if !self.capture_audio || self.source_kind == SourceKind::Window {
+            return Ok(());
+        }
+        let Some(program) = self.audio_program.clone() else {
+            return Ok(());
+        };
+        if process_names(&[program.pid]).get(&program.pid) == Some(&program.name) {
+            return Ok(());
+        }
+        self.programs = load_programs(&load_windows());
+        match self.programs.iter().find(|p| p.name == program.name) {
+            Some(p) => {
+                self.audio_program = Some(p.clone());
+                self.audio.set_source(self.current_audio_source());
+                Ok(())
+            }
+            None => Err(format!(
+                "{} ya no está abierto: elige otro programa o «Todo el sistema».",
+                program.name
+            )),
         }
     }
 
@@ -430,6 +511,10 @@ impl RecorderApp {
             };
             return;
         };
+        if let Err(e) = self.check_audio_program() {
+            self.status = e;
+            return;
+        }
 
         let now = chrono::Local::now();
         let stamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
@@ -756,13 +841,13 @@ impl RecorderApp {
 
     /// Sección de audio: un medidor para el sistema (o el programa) y otro para el micrófono.
     fn draw_audio(&self, ui: &mut egui::Ui) {
-        let (label, hint) = match self.source_kind {
-            SourceKind::Window => ("🔊 Programa", "Solo el audio de la ventana elegida"),
-            SourceKind::Monitor | SourceKind::Region => ("🔊 Sistema", "Lo que suena por los altavoces"),
+        let (label, hint) = match self.current_audio_source() {
+            AudioSource::Process { .. } => ("🔊 Programa", "Solo el audio del programa elegido"),
+            _ => ("🔊 Sistema", "Lo que suena por los altavoces"),
         };
         for (label, hint, level) in [
             (label, hint, self.meter_level),
-            ("🎙 Micrófono", "Micrófono predeterminado de Windows", self.mic_meter_level),
+            ("🎙 Micrófono", "Nivel del micrófono elegido", self.mic_meter_level),
         ] {
             ui.horizontal(|ui| {
                 ui.add_sized([96.0, 18.0], egui::Label::new(label))
@@ -903,9 +988,80 @@ impl RecorderApp {
         let recording = self.is_recording();
         ui.add_enabled_ui(!recording, |ui| {
             ui.checkbox(&mut self.capture_cursor, "Capturar el cursor");
-            ui.checkbox(&mut self.capture_audio, "Grabar audio del sistema");
-            ui.checkbox(&mut self.capture_mic, "Grabar micrófono");
+            ui.horizontal(|ui| {
+                if self.source_kind == SourceKind::Window {
+                    ui.checkbox(&mut self.capture_audio, "Grabar solo el audio de la ventana");
+                } else {
+                    ui.checkbox(&mut self.capture_audio, "Grabar audio de:");
+                    self.draw_program_combo(ui);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.capture_mic, "Grabar micrófono:");
+                self.draw_mic_combo(ui);
+            });
         });
+    }
+
+    /// Desplegable del programa cuyo audio se graba; la lista se actualiza al abrirlo.
+    fn draw_program_combo(&mut self, ui: &mut egui::Ui) {
+        const ALL: &str = "Todo el sistema";
+        let current = self.audio_program.as_ref().map(|p| p.pid);
+        let mut selected = current;
+        let response = egui::ComboBox::from_id_salt("audio_program")
+            .selected_text(self.audio_program.as_ref().map_or(ALL, |p| &p.name))
+            .width(ui.available_width().min(260.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, None, ALL);
+                for p in &self.programs {
+                    // Recortado: un título largo ensancharía la lista más que la ventana.
+                    let label = format!("{} — {:.40}", p.name, p.title);
+                    ui.selectable_value(&mut selected, Some(p.pid), label);
+                }
+            })
+            .response;
+        if selected != current {
+            self.audio_program = self
+                .programs
+                .iter()
+                .find(|p| Some(p.pid) == selected)
+                .cloned();
+            self.audio.set_source(self.current_audio_source());
+        } else if response.clicked() {
+            self.programs = load_programs(&load_windows());
+        }
+    }
+
+    /// Desplegable de micrófonos; la lista se actualiza al abrirlo.
+    fn draw_mic_combo(&mut self, ui: &mut egui::Ui) {
+        const DEFAULT: &str = "Predeterminado de Windows";
+        let selected_text = match &self.mic_id {
+            None => DEFAULT,
+            Some(id) => self
+                .microphones
+                .iter()
+                .find(|m| m.id == *id)
+                .map_or("No conectado: uso el predeterminado", |m| &m.name),
+        };
+        let mut selected = self.mic_id.clone();
+        let response = egui::ComboBox::from_id_salt("microphone")
+            .selected_text(selected_text)
+            .width(ui.available_width().min(260.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, None, DEFAULT);
+                for m in &self.microphones {
+                    ui.selectable_value(&mut selected, Some(m.id.clone()), &m.name);
+                }
+            })
+            .response;
+        if selected != self.mic_id {
+            self.mic_id = selected.clone();
+            self.mic.set_source(AudioSource::Microphone(selected));
+        } else if response.clicked() {
+            self.microphones = audio::list_microphones();
+        }
     }
 
     /// Selector de carpeta de salida.
@@ -1081,6 +1237,90 @@ impl RecorderApp {
         });
     }
 
+    /// Aviso de versión nueva: notas, descarga con progreso y reinicio. Durante una grabación no
+    /// se muestra, para no tapar los controles; reaparece al terminarla.
+    fn draw_update_window(&mut self, ctx: &egui::Context) {
+        self.updater.poll();
+        if self.is_recording() {
+            return;
+        }
+        let Some(release) = self.updater.release.clone() else {
+            // Sin versión que ofrecer, el resultado de la búsqueda manual va a la línea de estado.
+            if let Some(message) = self.updater.message.take() {
+                self.status = message;
+            }
+            return;
+        };
+        egui::Window::new(format!("Grabador de Pantalla {} disponible", release.version))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    ui.label(if release.notes.is_empty() {
+                        "Hay una versión nueva."
+                    } else {
+                        &release.notes
+                    });
+                });
+                ui.add_space(8.0);
+                if let Some(message) = &self.updater.message {
+                    ui.colored_label(egui::Color32::from_rgb(220, 70, 70), message);
+                }
+                if self.updater.state == update::State::Downloading {
+                    ui.add(egui::ProgressBar::new(self.updater.progress()).show_percentage());
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    if self.updater.state == update::State::Ready {
+                        if ui.button("Reiniciar y actualizar").clicked() {
+                            storage::save_config(&self.current_config());
+                            match update::install_and_launch() {
+                                // Salida directa: cerrar la ventana volvería a escribir la
+                                // configuración mientras la versión nueva la está leyendo.
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => {
+                                    self.updater.message = Some(format!("No se pudo instalar: {e}"));
+                                }
+                            }
+                        }
+                    } else if ui
+                        .button(format!("Actualizar ({})", human_size(release.size)))
+                        .clicked()
+                    {
+                        self.updater.download();
+                    }
+                    if ui.button("Ahora no").clicked() {
+                        self.update_skipped =
+                            Some((release.version.clone(), chrono::Local::now().timestamp()));
+                        self.updater.release = None;
+                        self.updater.message = None;
+                        self.updater.state = update::State::Idle;
+                        storage::save_config(&self.current_config());
+                    }
+                });
+            });
+    }
+
+    /// Autoría y versión, a la derecha de la barra inferior.
+    fn draw_credits(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let small = |text: &str| egui::RichText::new(text).small();
+            let can_check = self.updater.state == update::State::Idle && !self.is_recording();
+            let version = egui::Link::new(small(&format!("v{}", update::VERSION)));
+            if ui
+                .add_enabled(can_check, version)
+                .on_hover_text("Buscar actualizaciones")
+                .clicked()
+            {
+                self.updater.check_now();
+            }
+            ui.separator();
+            ui.hyperlink_to(small("github.com/edgarguitarist"), AUTHOR_URL);
+            ui.label(small("Por Edgar Laz ·"));
+        });
+    }
+
     /// Layout vertical clásico: todo apilado en una columna.
     fn draw_vertical_layout(&mut self, ui: &mut egui::Ui) {
         self.draw_preview(ui, None);
@@ -1200,13 +1440,16 @@ impl eframe::App for RecorderApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        // Barra inferior: consumo de recursos.
+        self.draw_update_window(&ctx);
+
+        // Barra inferior: consumo de recursos, autoría y versión.
         egui::Panel::bottom("recursos").show_inside(ui, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("CPU: {:.0}%", self.cpu_usage)).small());
                 ui.separator();
                 ui.label(egui::RichText::new(format!("RAM: {:.0} MB", self.mem_mb)).small());
+                self.draw_credits(ui);
             });
             ui.add_space(2.0);
         });
@@ -1342,6 +1585,38 @@ fn load_windows() -> Vec<WindowChoice> {
     out
 }
 
+/// Nombre del ejecutable de cada proceso que siga abierto.
+fn process_names(pids: &[u32]) -> HashMap<u32, String> {
+    let pids: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+    let mut sys = System::new();
+    // `false`: con `true`, sysinfo descarta los PID que vengan repetidos (varias ventanas).
+    sys.refresh_processes(ProcessesToUpdate::Some(&pids), false);
+    sys.processes()
+        .iter()
+        .map(|(pid, p)| (pid.as_u32(), p.name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// Programas con ventana, uno por proceso y ordenados por nombre.
+fn load_programs(windows: &[WindowChoice]) -> Vec<ProgramChoice> {
+    let names = process_names(&windows.iter().map(|w| w.pid).collect::<Vec<_>>());
+    let mut out: Vec<ProgramChoice> = Vec::new();
+    for w in windows {
+        if out.iter().any(|p| p.pid == w.pid) {
+            continue;
+        }
+        if let Some(name) = names.get(&w.pid) {
+            out.push(ProgramChoice {
+                pid: w.pid,
+                name: name.clone(),
+                title: w.title.clone(),
+            });
+        }
+    }
+    out.sort_by_key(|p| p.name.to_lowercase());
+    out
+}
+
 /// Carpeta de salida por defecto: `%USERPROFILE%\Videos` si existe, si no el directorio actual.
 fn default_output_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -1355,7 +1630,26 @@ fn default_output_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::region_pixels;
+    use super::{load_programs, region_pixels, WindowChoice};
+    use windows_capture::window::Window;
+
+    #[test]
+    fn programas_uno_por_proceso_y_sin_los_cerrados() {
+        let me = std::process::id();
+        let window = |pid, title: &str| WindowChoice {
+            window: Window::from_raw_hwnd(std::ptr::null_mut()),
+            label: String::new(),
+            title: title.to_owned(),
+            pid,
+            width: 1,
+            height: 1,
+        };
+        // Los PID de Windows son múltiplos de 4: u32::MAX no existe.
+        let programs = load_programs(&[window(me, "a"), window(me, "b"), window(u32::MAX, "c")]);
+        assert_eq!(programs.len(), 1);
+        assert_eq!((programs[0].pid, programs[0].title.as_str()), (me, "a"));
+        assert!(programs[0].name.ends_with(".exe"));
+    }
 
     #[test]
     fn region_queda_dentro_del_monitor_y_con_lados_pares() {

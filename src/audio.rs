@@ -31,14 +31,37 @@ const BLOCK_ALIGN: usize = (CHANNELS as usize) * (BITS as usize / 8);
 const PROCESS_BUFFER_HNS: i64 = 200_000;
 
 /// De dónde se captura el audio.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AudioSource {
     /// Loopback del dispositivo de reproducción por defecto (todo el sistema).
     System,
     /// Loopback de un proceso concreto (y, si `include_tree`, sus procesos hijos).
     Process { pid: u32, include_tree: bool },
-    /// Micrófono (dispositivo de captura por defecto).
-    Microphone,
+    /// Micrófono con ese id de dispositivo, o el predeterminado de Windows si es `None`.
+    Microphone(Option<String>),
+}
+
+/// Un micrófono conectado.
+pub struct Microphone {
+    pub id: String,
+    pub name: String,
+}
+
+/// Micrófonos activos. Va en un hilo propio porque aquí COM usa MTA y el hilo de la interfaz, STA.
+pub fn list_microphones() -> Vec<Microphone> {
+    let list = || -> Result<Vec<Microphone>, Box<dyn std::error::Error>> {
+        let _ = initialize_mta();
+        let devices = DeviceEnumerator::new()?.get_device_collection(&Direction::Capture)?;
+        // Se omite el dispositivo que falle, sin perder el resto.
+        Ok(devices
+            .into_iter()
+            .flatten()
+            .filter_map(|d| Some(Microphone { id: d.get_id().ok()?, name: d.get_friendlyname().ok()? }))
+            .collect())
+    };
+    thread::spawn(move || list().unwrap_or_default())
+        .join()
+        .unwrap_or_default()
 }
 
 /// Estado del destino de grabación; existe solo mientras se está grabando.
@@ -145,14 +168,14 @@ fn current_source(shared: &Shared) -> AudioSource {
     shared
         .source
         .lock()
-        .map(|g| *g)
+        .map(|g| g.clone())
         .unwrap_or(AudioSource::System)
 }
 
 /// Punto de entrada del hilo. Construye un cliente para la fuente deseada y lo corre hasta que se
 /// pide parar o la fuente cambia; entonces lo reconstruye. Si una fuente por proceso falla (p. ej.
-/// Windows sin soporte), cae al audio del sistema; si todo falla, mantiene silencio hasta que la
-/// fuente cambie, para no colgar el encoder ni consumir CPU en vano.
+/// Windows sin soporte), cae al audio del sistema; si falta el micrófono elegido, al
+/// predeterminado; si todo falla, mantiene silencio hasta que la fuente cambie, para no colgar el encoder ni consumir CPU en vano.
 fn run(shared: &Arc<Shared>, sink: &Arc<Mutex<Option<RecordSink>>>) {
     // COM en modo MTA para este hilo (no en el de la interfaz).
     let _ = initialize_mta();
@@ -163,17 +186,21 @@ fn run(shared: &Arc<Shared>, sink: &Arc<Mutex<Option<RecordSink>>>) {
         }
         let source = current_source(shared);
 
-        let end = match capture_once(shared, sink, source, source) {
+        let end = match capture_once(shared, sink, &source, &source) {
             Ok(end) => end,
             Err(e) => {
-                // Si falló el modo por proceso, probamos el audio del sistema como respaldo.
-                if matches!(source, AudioSource::Process { .. }) {
-                    eprintln!("[audio] loopback por proceso falló ({e}); uso audio del sistema.");
-                    match capture_once(shared, sink, source, AudioSource::System) {
+                let fallback = match &source {
+                    AudioSource::Process { .. } => Some(AudioSource::System),
+                    AudioSource::Microphone(Some(_)) => Some(AudioSource::Microphone(None)),
+                    _ => None,
+                };
+                if let Some(fallback) = fallback {
+                    eprintln!("[audio] la fuente elegida falló ({e}); uso la predeterminada.");
+                    match capture_once(shared, sink, &source, &fallback) {
                         Ok(end) => end,
                         Err(e2) => {
-                            eprintln!("[audio] audio del sistema no disponible ({e2}); silencio.");
-                            if silence_until_change(shared, sink, source) {
+                            eprintln!("[audio] fuente predeterminada no disponible ({e2}); silencio.");
+                            if silence_until_change(shared, sink, &source) {
                                 return;
                             }
                             continue;
@@ -181,7 +208,7 @@ fn run(shared: &Arc<Shared>, sink: &Arc<Mutex<Option<RecordSink>>>) {
                     }
                 } else {
                     eprintln!("[audio] loopback no disponible ({e}); silencio.");
-                    if silence_until_change(shared, sink, source) {
+                    if silence_until_change(shared, sink, &source) {
                         return;
                     }
                     continue;
@@ -203,8 +230,8 @@ fn run(shared: &Arc<Shared>, sink: &Arc<Mutex<Option<RecordSink>>>) {
 fn capture_once(
     shared: &Arc<Shared>,
     sink: &Arc<Mutex<Option<RecordSink>>>,
-    run_source: AudioSource,
-    use_source: AudioSource,
+    run_source: &AudioSource,
+    use_source: &AudioSource,
 ) -> Result<LoopEnd, Box<dyn std::error::Error>> {
     let (mut audio_client, buffer_hns) = match use_source {
         AudioSource::System => {
@@ -218,14 +245,23 @@ fn capture_once(
         AudioSource::Process { pid, include_tree } => {
             // Captura solo el audio de ese proceso (y sus hijos si include_tree). En este modo
             // get_device_period no funciona, así que usamos un período fijo.
-            let client = AudioClient::new_application_loopback_client(pid, include_tree)?;
+            let client = AudioClient::new_application_loopback_client(*pid, *include_tree)?;
             (client, PROCESS_BUFFER_HNS)
         }
-        AudioSource::Microphone => {
-            // Captura normal (no loopback) del micrófono por defecto; autoconvert lo lleva a
+        AudioSource::Microphone(id) => {
+            // Captura normal (no loopback) del micrófono; autoconvert lo lleva a
             // 48 kHz estéreo aunque el micro sea mono.
             let enumerator = DeviceEnumerator::new()?;
-            let device = enumerator.get_default_device(&Direction::Capture)?;
+            let device = match id {
+                None => enumerator.get_default_device(&Direction::Capture)?,
+                // `DeviceEnumerator::get_device` de wasapi 0.23 usa un puntero ya liberado.
+                Some(id) => enumerator
+                    .get_device_collection(&Direction::Capture)?
+                    .into_iter()
+                    .flatten()
+                    .find(|d| d.get_id().is_ok_and(|other| other == *id))
+                    .ok_or("el micrófono elegido no está conectado")?,
+            };
             let client = device.get_iaudioclient()?;
             let (_default_period, min_period) = client.get_device_period()?;
             (client, min_period)
@@ -257,7 +293,7 @@ fn capture_once(
         if shared.stop.load(Ordering::SeqCst) {
             break LoopEnd::Stop;
         }
-        if current_source(shared) != run_source {
+        if current_source(shared) != *run_source {
             break LoopEnd::SourceChanged;
         }
 
@@ -291,14 +327,14 @@ fn capture_once(
 fn silence_until_change(
     shared: &Arc<Shared>,
     sink: &Arc<Mutex<Option<RecordSink>>>,
-    run_source: AudioSource,
+    run_source: &AudioSource,
 ) -> bool {
     let mut empty: VecDeque<u8> = VecDeque::new();
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return true;
         }
-        if current_source(shared) != run_source {
+        if current_source(shared) != *run_source {
             return false;
         }
         thread::sleep(Duration::from_millis(50));

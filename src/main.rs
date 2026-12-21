@@ -7,6 +7,7 @@ mod hdr;
 mod preview;
 mod recorder;
 mod storage;
+mod update;
 
 use app::RecorderApp;
 
@@ -66,7 +67,7 @@ fn run_selftest() {
     let center = [width / 4 & !1, height / 4 & !1, width / 2 & !1, height / 2 & !1];
 
     let system = audio::AudioEngine::start();
-    let mic = audio::AudioEngine::start_with(audio::AudioSource::Microphone);
+    let mic = audio::AudioEngine::start_with(audio::AudioSource::Microphone(None));
     selftest_pass(monitor, None, &system, &mic, "screen-recorder-selftest.mp4");
     selftest_pass(monitor, Some(center), &system, &mic, "screen-recorder-selftest-region.mp4");
 }

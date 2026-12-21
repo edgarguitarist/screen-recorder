@@ -21,7 +21,7 @@ cargo build --release
 # primario (completo y recortado a su zona central) con sistema + micrófono mezclados.
 cargo run -- --selftest
 
-# Ejecutar los tests (config/historial, mezcla de audio, volteo de filas, región en píxeles)
+# Ejecutar los tests (config/historial, mezcla de audio, volteo de filas, región en píxeles, versiones)
 cargo test
 ```
 
@@ -72,7 +72,7 @@ Flujo real:
   estática** (sin frames nuevos). Descarta el audio previo al primer frame para alinear A/V.
 - **`src/audio.rs`** — Motor de audio (loopback WASAPI vía `wasapi`) que vive mientras la app está
   abierta. La fuente (`AudioSource`) puede ser **todo el sistema** (dispositivo de render por
-  defecto), **el micrófono** por defecto (`AudioSource::Microphone`, captura normal; la app tiene un
+  defecto), **un micrófono** (`AudioSource::Microphone(id)`, `None` = el predeterminado; captura normal; la app tiene un
   segundo `AudioEngine` para él, creado con `start_with`) o **un proceso concreto**
   (`AudioClient::new_application_loopback_client`, con
   `include_tree` para incluir procesos hijos como el servicio de audio de un navegador). `AudioEngine`
@@ -84,13 +84,18 @@ Flujo real:
   huecos (`emit_until_now`, sincronizado por reloj de pared). Si el modo por proceso falla (Windows
   sin soporte), cae al audio del sistema; si todo falla, mantiene silencio (`silence_until_change`)
   para no colgar el encoder.
+- **`src/update.rs`** — Actualizador (mismo esquema que el `Actualizador.kt` de Lince, Clima y
+  Reproductor). Al abrir (solo en release) o al pulsar la versión en la barra inferior consulta
+  `releases/latest` con el `curl.exe` de Windows, baja el primer asset `.exe` a
+  `screen-recorder.exe.new` y, al reiniciar, renombra el actual a `.exe.old` (se borra en el
+  siguiente arranque). «Ahora no» calla esa versión 24 h (`Config::update_skipped`).
 - **`src/preview.rs`** — Vista previa en vivo, independiente de la grabación. `PreviewCapture::start`
   acepta el mismo `CaptureTarget` (monitor o ventana) y despacha a `start_item::<T>()`. Usa
   `windows-capture` limitado a ~30 fps; cada frame se reduce (downscale por muestreo) a una altura
   objetivo, se convierte de BGRA a RGBA y se envía por un `sync_channel(1)` (solo importa el frame
   más reciente). El último frame se reutiliza como miniatura al iniciar una grabación.
 - **`src/storage.rs`** — Persistencia en JSON. `Config` (monitor, fuente ventana + título de la
-  última ventana, región, FPS, bitrate, cursor, audio, micrófono, carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
+  última ventana, región, FPS, bitrate, cursor, audio y su programa, micrófono y su id, carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
   guardan en `%APPDATA%\screen-recorder\` (config.json, history.json y `thumbnails\`). `Config`
   usa `#[serde(default)]` para tolerar JSON parciales de versiones anteriores. Contiene los tests
   unitarios del repo.
@@ -117,6 +122,7 @@ screen-recorder/
     ├── recorder.rs     # Captura de vídeo y codificación MP4 (windows-capture)
     ├── audio.rs        # Motor de audio del sistema (loopback WASAPI)
     ├── preview.rs      # Vista previa en vivo (captura ligera escalada)
+    ├── update.rs      # Actualizador desde los releases de GitHub
     ├── hdr.rs          # Monitores HDR: captura RGBA16F → sRGB 8 bits (blanco SDR)
     └── storage.rs      # Persistencia JSON de config e historial (+ tests)
 ```
@@ -137,8 +143,8 @@ screen-recorder/
 
 ## Notas
 
-- En modo **Monitor** el audio se captura como loopback del dispositivo de reproducción
-  **predeterminado**; cambiar de salida a mitad de grabación puede detener la captura de audio. En
+- En modo **Monitor** y **Región** el audio es, por defecto, el loopback del dispositivo de
+  reproducción **predeterminado**, o el de un programa elegido (`audio_program`); cambiar de salida a mitad de grabación puede detener la captura de audio. En
   modo **Ventana** se captura solo el audio del **programa** de esa ventana (*process loopback*, con
   `include_tree` para cubrir procesos hijos como el servicio de audio de un navegador). El *process
   loopback* requiere Windows 10 20H1+/11; si no está disponible se cae al audio del sistema.
@@ -155,4 +161,7 @@ screen-recorder/
   se sigue capturando `Bgra8` por GPU como antes.
 - `.cargo/config.toml` enlaza el runtime de Visual C++ estático (`+crt-static`): el `.exe` es
   portable y no necesita vcredist.
+- **Publicar una versión**: subir `version` en `Cargo.toml`, `cargo build --release` y
+  `gh release create vX.Y.Z target/release/screen-recorder.exe --title … --notes …`. El tag debe
+  coincidir con `Cargo.toml` o la app ofrecerá la misma versión una y otra vez.
 - No hay CI ni scripts de build adicionales: todo se gestiona con `cargo`.
