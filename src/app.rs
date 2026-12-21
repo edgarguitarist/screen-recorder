@@ -847,7 +847,7 @@ impl RecorderApp {
         };
         for (label, hint, level) in [
             (label, hint, self.meter_level),
-            ("🎙 Micrófono", "Nivel del micrófono elegido", self.mic_meter_level),
+            ("🎤 Micrófono", "Nivel del micrófono elegido", self.mic_meter_level),
         ] {
             ui.horizontal(|ui| {
                 ui.add_sized([96.0, 18.0], egui::Label::new(label))
@@ -865,8 +865,8 @@ impl RecorderApp {
             ui.horizontal(|ui| {
                 ui.label("Fuente:");
                 ui.selectable_value(&mut self.source_kind, SourceKind::Monitor, "🖵 Monitor");
-                ui.selectable_value(&mut self.source_kind, SourceKind::Window, "🗔 Ventana");
-                ui.selectable_value(&mut self.source_kind, SourceKind::Region, "▭ Región");
+                ui.selectable_value(&mut self.source_kind, SourceKind::Window, "🗖 Ventana");
+                ui.selectable_value(&mut self.source_kind, SourceKind::Region, "⛶ Región");
             });
             ui.add_space(4.0);
             match self.source_kind {
@@ -1149,7 +1149,7 @@ impl RecorderApp {
         let (icon, tip) = if self.two_column_layout {
             ("☰ Una columna", "Cambiar al layout vertical")
         } else {
-            ("▥ Dos columnas", "Cambiar al layout de dos columnas")
+            ("⊞ Dos columnas", "Cambiar al layout de dos columnas")
         };
         if ui.button(icon).on_hover_text(tip).clicked() {
             self.two_column_layout = !self.two_column_layout;
