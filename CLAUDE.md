@@ -97,8 +97,9 @@ Flujo real:
 - **`src/storage.rs`** — Persistencia en JSON. `Config` (monitor, fuente ventana + título de la
   última ventana, región, FPS, bitrate, cursor, audio y su programa, micrófono y su id, carpeta, layout) e `HistoryEntry` (ruta, fecha, duración, tamaño, resolución, miniatura) se
   guardan en `%APPDATA%\screen-recorder\` (config.json, history.json y `thumbnails\`). `Config`
-  usa `#[serde(default)]` para tolerar JSON parciales de versiones anteriores. Contiene los tests
-  unitarios del repo.
+  usa `#[serde(default)]` para tolerar JSON parciales de versiones anteriores.
+
+Los tests unitarios están en `app`, `hdr`, `preview`, `recorder`, `storage` y `update`.
 
 Datos en disco: config, historial y miniaturas se guardan en `%APPDATA%\screen-recorder\`. Los
 vídeos se nombran `grabacion_AAAA-MM-DD_HH-MM-SS.mp4` en la carpeta de salida elegida (por
@@ -124,7 +125,7 @@ screen-recorder/
     ├── preview.rs      # Vista previa en vivo (captura ligera escalada)
     ├── update.rs      # Actualizador desde los releases de GitHub
     ├── hdr.rs          # Monitores HDR: captura RGBA16F → sRGB 8 bits (blanco SDR)
-    └── storage.rs      # Persistencia JSON de config e historial (+ tests)
+    └── storage.rs      # Persistencia JSON de config e historial
 ```
 
 ## Dependencias clave (Cargo.toml)
